@@ -1,1852 +1,1164 @@
 ==== SYSTEM ==== MODEL_NAME:GPT-5.5
 
-# Mixed Split-K + Slice-K: A Decode-Oriented BF16/FP16 GEMM Kernel for LLM Serving
+# Mixed Split-K + Slice-K GEMM for LLM Decode on AMD GPUs
 
-Large-language-model serving does not spend all of its time in beautiful square GEMMs.
+This kernel was not written to win a peak-TFLOPS chart.
 
-In prefill, GEMMs often have large `M`, and conventional high-throughput tiling works well. In decode, however, the common shape is much less friendly:
+It was written for a more practical problem: **BF16/FP16 GEMMs in large-model decode**, where `M` is often tiny, `N` is irregular, `K` is large, and a conventional “large square GEMM” optimization strategy leaves many CUs underutilized.
 
-```text
-C[M, N] = A[M, K] @ B[N, K]^T
-```
+In decode, the GEMM shapes are very different from the 4096×4096 benchmark shapes usually used to advertise peak throughput. Across models we see patterns like:
 
-where `M` is the number of active tokens in the decode batch, usually small, while `N` and `K` are model dimensions. For many production serving configurations, `M` is not 4096. It is often `1`, `2`, `4`, `8`, `16`, `32`, `64`, `128`, or a few hundred.
-
-That changes the optimization target.
-
-This kernel is not designed as a peak-TFLOPS showcase for large square GEMM. The motivation is LLM decode GEMM: small-`M`, large-`N/K`, BF16/FP16 matrix multiplies that appear repeatedly in models such as GPT-OSS, DeepSeek V3, GLM, Kimi K2, Llama, and Qwen. The key problem is that a normal CTA tiling strategy does not expose enough parallelism when `M` is tiny. The solution in this kernel is to combine two forms of K parallelism:
-
-1. **Split-K**: split the K dimension across multiple CTAs and reduce partial results through global atomics.
-2. **Slice-K**: split the K dimension inside one CTA across multiple warp groups and reduce partial results through LDS.
-
-Together they form a mixed **SPK + Slice-K** GEMM strategy for skinny decode workloads.
-
-The implementation is written in FlyDSL and lowers to AMD ROCm/ROCDL primitives, using MFMA instructions, LDS staging, async global-to-LDS copies, LDS swizzling, software pipelining, and explicit scheduling annotations.
-
----
-
-## Why Decode GEMM Needs a Different Kernel
-
-A conventional GEMM kernel usually obtains GPU occupancy from the `M × N` tile grid. That works when both `M` and `N` are large. But in decode, `M` can be extremely small.
-
-Consider a GEMM such as:
-
-```text
-M = 1
-N = 2880
-K = 4096
-```
-
-or:
-
-```text
-M = 1
-N = 128
-K = 2880
-```
-
-A standard `128 × 128` or `64 × 128` CTA tile gives only a few CTAs. On a large GPU, that leaves most compute units idle. The GEMM may have enough arithmetic in `K`, but not enough independent workgroups in the `M × N` grid.
-
-The shape data from real LLMs shows this clearly.
-
-| Model family | Decode-relevant GEMM pattern |
+| Model family | Typical decode / small-batch GEMM shapes |
 |---|---|
-| DeepSeek V3 | `M = 1..256`, `N ∈ {256, 2112, 3072, 7168, 16160}`, `K ∈ {1536, 2048, 7168}` |
-| GPT-OSS | `M = 1..256`, `N ∈ {128, 640, 2560, 2880, 5120}`, `K ∈ {512, 2048, 2880, 4096}`, bias enabled |
-| GLM5 | `M = 1,2,4,...,256` for decode-like cases, plus large prefill cases; `N` ranges from tiny values like `32` to large values like `38720` |
-| Kimi K2 | many fine-grained decode shapes such as `M = 8..512`, `N = 384/1024/2112/7168`, `K = 512/7168` |
-| Llama 70B | `M = 1..32768`, with decode shapes such as `M = 1,16,32,64,128`, `N/K` around `8192`, `10240`, `14336`, `57344`, etc. |
-| Llama 450B | `M = 1..32768`, large `N/K` such as `N = 2304/4608/9216/16384/26624/53248`, `K = 2048..26624` |
-| Qwen32B | `M = 1..32768`, `N ∈ {100, 200, 800, 5120, 6400, 12800, 51200}`, `K ∈ {640, 1280, 3200, 5120, 6400, 25600}` |
+| DeepSeek V3 | `M=1..256`, `N={256, 2112, 3072, 7168, 16160}`, `K={1536, 2048, 7168}` |
+| GPT-OSS-120B | `M=1..256`, `N={128, 640, 2560, 2880, 5120}`, `K={512, 2048, 2880, 4096}` |
+| GLM-5 | `M={1,2,4,...,256,16384}`, `N={32,128,256,2624,4096,6144,38720}`, `K={2048,3072,4096,6144}` |
+| Kimi K2 | many narrow-M cases such as `M=8..512`, `N=384/1024/2112/7168`, `K=512/7168` |
+| Llama 70B / 450B | `M=1..32768`, but decode-critical cases include `M=1,16,32,64`, with large `N,K` such as `8192`, `16384`, `26624`, `57344` |
+| Qwen 32B | `M=1..32768`, `N={100,200,800,5120,6400,12800,51200}`, `K={640,1280,3200,5120,6400,25600}` |
 
-The important observation is not that these models contain big GEMMs. They do. The important observation is that during decode, the serving path repeatedly hits **skinny GEMMs** where `M` is too small to fill the GPU with a normal `M × N` tile grid.
+The key observation is simple:
 
-So the kernel has to manufacture parallelism from somewhere else.
+> In decode, `M` is often too small to expose enough parallelism with a normal block-tiled GEMM.  
+> We need to manufacture parallelism along `K`, while keeping reduction overhead under control.
 
-That somewhere else is `K`.
-
----
-
-## Kernel Overview
-
-The kernel computes:
-
-```text
-C[M, N] = A[M, K] @ B[N, K]^T
-```
-
-where:
-
-- `A` is shaped `[M, K]`
-- `B` is shaped `[N, K]`
-- `C` is shaped `[M, N]`
-- input dtype is FP16 or BF16
-- accumulation is FP32
-- output is FP16/BF16
-- optional bias is supported
-- `M` is runtime dynamic
-- `N` and `K` are compile-time specialized
-
-The kernel entry point is generated by:
-
-```python
-compile_hgemm_kernel(
-    dtype,
-    n,
-    k,
-    TILE_M=128,
-    TILE_N=128,
-    TILE_K=64,
-    SPLIT_K=1,
-    BLOCK_M_WARPS=2,
-    BLOCK_N_WARPS=2,
-    BLOCK_K_WARPS=1,
-    B_TO_LDS=False,
-    HAS_BIAS=False,
-)
-```
-
-The most important tuning parameters are:
-
-| Parameter | Meaning |
-|---|---|
-| `TILE_M` | CTA tile size in M |
-| `TILE_N` | CTA tile size in N |
-| `TILE_K` | K tile per main-loop iteration |
-| `SPLIT_K` | number of CTA-level K partitions |
-| `BLOCK_M_WARPS` | number of warp groups along M |
-| `BLOCK_N_WARPS` | number of warp groups along N |
-| `BLOCK_K_WARPS` | number of warp groups along K inside a CTA |
-| `B_TO_LDS` | whether B is staged through LDS |
-| `HAS_BIAS` | whether bias is fused into the output |
-
-The launch grid is:
-
-```python
-grid = (ceil(M / BLOCK_M) * N_BLOCKS, SPLIT_K, 1)
-```
-
-where:
-
-```python
-N_BLOCKS = n // TILE_N
-```
-
-The `x` grid dimension covers the normal `M × N` tiling. The `y` grid dimension is the Split-K dimension.
+That is the motivation behind this **mixed Split-K + Slice-K GEMM**.
 
 ---
 
-## The Two K-Parallelism Mechanisms
+## What the Kernel Does
 
-### 1. Split-K: CTA-Level K Parallelism
-
-When `SPLIT_K > 1`, the full K dimension is divided into multiple independent CTA groups.
-
-The code computes:
-
-```python
-ks = k // SPLIT_K
-ks_begin = block_idx.y * ks
-```
-
-Each Split-K CTA computes only a slice of the K dimension:
+At a high level, the kernel computes:
 
 ```text
-K range for split block y:
-[block_idx.y * ks, (block_idx.y + 1) * ks)
+C[M, N] = A[M, K] x B[N, K]^T
 ```
 
-This increases workgroup count by `SPLIT_K`.
+for FP16/BF16 inputs, with optional bias.
 
-For skinny GEMM, this is crucial. If the original grid has too few CTAs, Split-K multiplies the number of CTAs and exposes more parallelism to the GPU.
+The implementation is written in **FlyDSL**, targeting AMD ROCm GPUs. The kernel uses:
 
-The cost is reduction. Multiple CTAs produce partial sums for the same output tile. The kernel handles this by:
+- MFMA instructions for FP16/BF16 matrix compute.
+- LDS staging for A and optionally B.
+- async global-to-LDS copies on newer architectures.
+- LDS swizzling to reduce bank conflicts.
+- software pipelining between global loads, LDS reads, and MFMA.
+- **Split-K** across workgroups.
+- **Slice-K** inside a workgroup.
+- atomic accumulation when Split-K is enabled.
 
-1. Initializing `C` once.
-2. Computing each Split-K partial.
-3. Accumulating partials into `C` using global atomic floating-point add.
-4. Using a semaphore/signal pair to ensure initialization happens before atomic accumulation.
+The important part is not just that Split-K exists. The important part is how Split-K and Slice-K are combined.
 
-The relevant constants and tensors are:
+---
 
-```python
-SPLIT_K_SEMAPHORE_MAX_LEN = 256
-semaphore_: GTensor[i32]
-signal_: GTensor[i32]
+## Why Split-K?
+
+For a normal GEMM, the grid is usually distributed over the `M × N` tile space.
+
+That works well when `M` is large.
+
+But decode often has shapes such as:
+
+```text
+M=1,  N=2560, K=2880
+M=8,  N=5120, K=2880
+M=32, N=384,  K=7168
+M=32, N=2880, K=2048
 ```
 
-The initialization path is:
+If `M` is small, the number of `M × N` tiles is small. The GPU may not receive enough workgroups to fill all CUs.
 
-```python
-if IS_SPLIT_K:
-    zero_c()
+Split-K solves this by splitting the reduction dimension:
+
+```text
+K = K0 + K1 + ... + Ksplit-1
 ```
 
-Inside `zero_c()`, only the first K split initializes the output tile:
+Each Split-K workgroup computes a partial result:
 
-```python
-cond_ks0 = ks_idx == 0
+```text
+C_partial = A[:, K_i] x B[:, K_i]^T
 ```
 
-If bias is enabled, the initialized value is bias. Otherwise, it is zero.
+Then the partial results are accumulated into `C`.
 
-After initialization, thread 0 writes a signal:
+This increases parallelism, especially for small `M`.
 
-```python
-global_store_dword signal[signal_idx], 1
+But Split-K introduces two problems:
+
+1. The output must be initialized only once.
+2. Multiple workgroups need to safely accumulate into the same `C` tile.
+
+The kernel solves both with a lightweight semaphore/signal protocol.
+
+---
+
+## The Split-K Barrier Mechanism
+
+The Split-K path has three phases.
+
+### 1. Zero or initialize C once
+
+Only the `ks_idx == 0` Split-K group initializes the output tile.
+
+If bias is enabled, initialization writes bias into `C`; otherwise it writes zero.
+
+This is important because all later Split-K groups use atomic add into `C`.
+
+Conceptually:
+
+```text
+if split_k_id == 0:
+    C = bias or 0
+    signal[tile_id] = 1
 ```
 
-Other Split-K CTAs spin until the signal is visible:
+### 2. Other Split-K groups wait
 
-```python
-while signal[signal_idx] == 0:
+Other Split-K groups spin on the signal before accumulating.
+
+```text
+while signal[tile_id] == 0:
     wait
 ```
 
-Then all Split-K CTAs atomically add their partial result into `C`.
+This prevents a race where one Split-K group atomically adds into `C` before the first group has finished clearing or bias-initializing it.
 
-At the end, the last arriving Split-K CTA resets the semaphore and signal for reuse.
+### 3. Last Split-K group cleans up
 
-This design is simple, robust, and useful for decode GEMM because the extra global atomic cost is often worth the extra parallelism when `M` is very small.
+Each Split-K group increments a semaphore when it reaches the accumulation phase.
+
+The last arriving group resets both:
+
+```text
+semaphore[tile_id] = 0
+signal[tile_id] = 0
+```
+
+This makes the semaphore buffer reusable across launches or across tiles without requiring a separate cleanup kernel.
+
+The result is a self-contained Split-K protocol:
+
+```text
+zero/init C once
+wait for init
+atomic accumulate partial C
+last group resets state
+```
+
+This is one of the most important pieces of the design.
 
 ---
 
-### 2. Slice-K: Warp-Level K Parallelism Inside a CTA
+## Why Slice-K?
 
-Split-K increases the number of CTAs. Slice-K increases parallelism inside one CTA.
+Split-K creates parallelism across workgroups.
 
-Slice-K is enabled when:
+Slice-K creates parallelism **inside** a workgroup.
 
-```python
-BLOCK_K_WARPS > 1
-```
-
-The code defines:
-
-```python
-IS_SLICE_K = BLOCK_K_WARPS > 1
-K_SLICE = BLOCK_K // BLOCK_K_WARPS
-```
-
-Each warp group is assigned a different K slice:
-
-```python
-wid_k = wid // BLOCK_MN_WARPS
-warp_k_slice_base = wid_k * K_SLICE
-```
-
-So instead of every warp group computing the full `BLOCK_K`, each `wid_k` group computes only part of it.
-
-For example, if:
+The kernel parameter:
 
 ```text
-BLOCK_K = 64
-BLOCK_K_WARPS = 2
+BLOCK_K_WARPS
 ```
 
-then each K warp group computes:
+controls how many warp groups split the `K` tile inside one CTA.
+
+For example, if `BLOCK_K_WARPS=2`, two warp groups compute different slices of the same `BLOCK_K`.
+
+Each warp group accumulates its own partial `C` fragment. Before writing back to global memory, the kernel reduces those partial results through LDS:
 
 ```text
-K_SLICE = 32
+cs_[slice_k_id, m, n] = partial C
 ```
 
-The partial results are written to LDS:
-
-```python
-cs_[wid_k, m, n] = partial_value
-```
-
-Then the epilogue reduces across `wid_k`:
-
-```python
-vec = cs_[0, m, n]
-for ksi in range(1, BLOCK_K_WARPS):
-    vec += cs_[ksi, m, n]
-```
-
-If Split-K is disabled, the reduced value is stored directly to global memory.
-
-If Split-K is enabled, the CTA first performs the intra-CTA Slice-K reduction in LDS, then atomically adds the result to global memory as part of the Split-K reduction.
-
-This is why the kernel is “mixed”:
+Then the slices are summed:
 
 ```text
-Slice-K:
-    multiple warp groups inside one CTA compute partial K sums
-
-Split-K:
-    multiple CTAs compute partial K sums
-
-Final result:
-    intra-CTA reduction through LDS
-    inter-CTA reduction through global atomics
+C_tile = sum_k_slices cs_[k_slice, :, :]
 ```
+
+So Slice-K gives us another level of K-parallelism without immediately going to global atomics.
 
 ---
 
-## Why Mixed Split-K + Slice-K Helps Decode
+## Why Mix Split-K and Slice-K?
 
-For decode GEMM, the GPU needs more parallel work.
+They solve different problems.
 
-There are three possible sources of parallelism:
+| Technique | Scope | Purpose |
+|---|---|---|
+| Split-K | across workgroups | increase grid-level parallelism for small `M` |
+| Slice-K | inside one workgroup | increase warp-level parallelism and improve occupancy/useful work per CTA |
+| Split-K + Slice-K | both | expose more K parallelism while reducing global atomic pressure |
 
-```text
-M dimension
-N dimension
-K dimension
-```
-
-But decode often has tiny `M`. Sometimes `N` is also not very large, for example GPT-OSS shapes such as:
+When both are enabled, the reduction hierarchy is:
 
 ```text
-M = 1
-N = 128
-K = 2880
+MFMA accumulators
+    ↓
+intra-workgroup Slice-K reduction in LDS
+    ↓
+inter-workgroup Split-K accumulation with global atomic add
 ```
 
-The normal `M × N` grid may produce only one or a few CTAs. That is nowhere near enough for a large GPU.
+This is why the design is called “mixed Split-K + Slice-K”.
 
-Mixed Split-K + Slice-K uses K to expose additional work:
+It is especially useful for decode shapes where:
 
-```text
-More CTAs:
-    SPLIT_K
-
-More useful warp groups per CTA:
-    BLOCK_K_WARPS
-```
-
-This is especially useful for shapes like:
-
-```text
-M = 1..32
-N = 128/640/2560/2880/5120
-K = 2880/4096
-```
-
-which appear in GPT-OSS decode.
-
----
-
-## MFMA Backend
-
-The kernel supports both FP16 and BF16 and selects the MFMA instruction family based on architecture.
-
-For `gfx942`:
-
-```python
-WMMA_IMPL = WmmaHalf_m16n16k16(dtype)
-DMA_BYTES = 4
-MFMA_PER_WARP_K = 2
-ASYNC_COPY = False
-```
-
-For newer architectures such as `gfx950`:
-
-```python
-WMMA_IMPL = WmmaHalf_m16n16k32(dtype)
-DMA_BYTES = 16
-MFMA_PER_WARP_K = 1
-ASYNC_COPY = True
-```
-
-The FP16 path uses:
-
-```python
-rocdl.mfma_f32_16x16x16f16
-rocdl.mfma_f32_16x16x32_f16
-```
-
-The BF16 path uses:
-
-```python
-rocdl.mfma_f32_16x16x16bf16_1k
-rocdl.mfma_f32_16x16x32_bf16
-```
-
-The logical MFMA atom is:
-
-```text
-16 × 16 × 16   on gfx942-style path
-16 × 16 × 32   on gfx950-style path
-```
-
-Accumulation is always FP32:
-
-```python
-acc_init = constant_vector(0.0, vec<4xf32>)
-```
-
-The output is truncated back to the target dtype in the epilogue:
-
-```python
-val = val.truncf(dtype_)
-```
-
----
-
-## LDS Layout and XOR Swizzle
-
-The kernel stages A, and optionally B, through LDS.
-
-A small but important detail is the LDS swizzle:
-
-```python
-def swizzle_xor16(row, col_in_bytes, k_blocks16):
-    return col_in_bytes ^ ((row % k_blocks16) * 16)
-```
-
-This swizzle is applied when storing to LDS and when loading fragments from LDS.
-
-For A:
-
-```python
-col_in_bytes = k_local_idx * DTYPE_BYTES
-col_in_bytes = swizzle_xor16(m_local_idx, col_in_bytes, k_blocks16)
-as_.vec_store(...)
-```
-
-For B when `B_TO_LDS=True`:
-
-```python
-col_in_bytes = k_local_idx * DTYPE_BYTES
-col_in_bytes = swizzle_xor16(n_local_idx, col_in_bytes, k_blocks16)
-bs_.vec_store(...)
-```
-
-The purpose is to reduce LDS bank conflicts during fragment loads. The MFMA path consumes data in a structured per-lane layout, and naive LDS layout can create repeated bank conflicts. The XOR swizzle distributes accesses across banks while preserving simple address calculation.
-
----
-
-## Async Global-to-LDS Copy
-
-On architectures where `ASYNC_COPY=True`, the kernel uses raw buffer load directly into LDS:
-
-```python
-rocdl.raw_ptr_buffer_load_lds(...)
-```
-
-For A:
-
-```python
-ldg_sts_a_async(k_offset, lds_stage)
-```
-
-For B, if staged through LDS:
-
-```python
-ldg_sts_b_async(k_offset, lds_stage)
-```
-
-This avoids staging global loads through VGPRs before writing to LDS.
-
-The kernel uses two LDS stages:
-
-```python
-STAGES = 2
-```
-
-The main loop alternates:
-
-```text
-current_stage
-next_stage = 1 - current_stage
-```
-
-The intended pipeline is:
-
-```text
-while computing current K tile:
-    asynchronously load next K tile into the other LDS stage
-```
-
-This is the standard double-buffered GEMM pipeline, but here it is adapted to a Split-K/Slice-K skinny GEMM.
-
----
-
-## B Path: Direct Global Load or LDS Staging
-
-The kernel supports two modes:
-
-```python
-B_TO_LDS = False
-B_TO_LDS = True
-```
-
-When `B_TO_LDS=False`, A is staged through LDS, while B fragments are loaded directly from global memory:
-
-```python
-b_frags = ldg_matrix_b(k_offset)
-```
-
-This can be attractive for skinny decode shapes because B reuse inside a CTA may not justify the LDS traffic and synchronization.
-
-When `B_TO_LDS=True`, both A and B are staged through LDS:
-
-```python
-ldg_sts_a_async(...)
-ldg_sts_b_async(...)
-b_frags = lds_matrix_b(...)
-```
-
-This can be better for some larger `N/K` shapes where B reuse and memory scheduling justify the LDS staging cost.
-
-The tuning system can select between these modes per shape.
+- `M` is small,
+- `K` is large,
+- `N` may be medium or large,
+- there are not enough `M × N` tiles to saturate the GPU.
 
 ---
 
 ## The Hot Loop
 
-The core loop follows the usual GEMM structure:
+The inner loop follows a conventional high-performance GEMM pipeline:
+
+1. Load A from global memory.
+2. Optionally load B into LDS.
+3. Read A/B fragments from LDS or global.
+4. Issue MFMA.
+5. Prefetch the next K block.
+6. Overlap global memory, LDS reads, and MFMA.
+
+The kernel supports two paths:
+
+### B staged through LDS
+
+This path loads both A and B into LDS.
+
+It improves reuse and regularizes the memory access pattern, but uses more LDS.
+
+### B loaded directly from global
+
+This path stages only A in LDS and loads B fragments directly from global memory.
+
+For some skinny decode shapes, this can be better because it reduces LDS footprint and avoids unnecessary staging.
+
+The autotuning space includes both choices.
+
+---
+
+## LDS Layout and Swizzling
+
+The kernel applies an XOR-based LDS swizzle:
 
 ```text
-load A fragments
-load B fragments
-MFMA
-advance K
+col_in_bytes ^= (row % k_blocks16) * 16
 ```
 
-But with explicit pipelining and scheduling.
+The goal is to reduce LDS bank conflicts when MFMA operand fragments are read by the warp.
 
-For the `B_TO_LDS=True` path:
+This matters because once global memory latency is hidden, LDS bandwidth and bank conflicts often become the next bottleneck.
 
-```python
-a_frag = lds_matrix_a(current_stage)
-ldg_sts_a_async(k_offset + BLOCK_K, next_stage)
-ldg_sts_b_async(k_offset + BLOCK_K, next_stage)
-c_frags_new = block_mma_sync(a_frag, b_frags, c_frags)
-gpu.barrier()
-b_frags_next = lds_matrix_b(next_stage)
-```
+The swizzle is applied consistently for:
 
-For the `B_TO_LDS=False` path:
-
-```python
-if ASYNC_COPY:
-    ldg_sts_a_async(k_offset + BLOCK_K, next_stage)
-else:
-    a_regs_next = ldg_a(k_offset + BLOCK_K)
-
-b_frags_next = ldg_matrix_b(k_offset + BLOCK_K)
-c_frags = block_mma_sync(a_frags, b_frags, c_frags)
-
-if not ASYNC_COPY:
-    sts_a(a_regs_next, next_stage)
-
-gpu.barrier()
-a_frags_next = lds_matrix_a(next_stage)
-```
-
-The MFMA loop itself is:
-
-```python
-for kk in WARP_K_STEPS:
-    for ii in WARP_M_STEPS:
-        a_frag = ...
-        for jj in WARP_N_STEPS:
-            b_frag = ...
-            c_frag = MFMA(a_frag, b_frag, c_frag)
-```
-
-This maps each warp group to a local `WARP_M × WARP_N × K_SLICE` tile.
+- global-to-LDS stores,
+- async copies,
+- LDS reads for MFMA fragments.
 
 ---
 
-## Explicit Scheduling
+## Why FlyDSL Helps
 
-The kernel contains a small online scheduler:
+This kernel would be painful to maintain as handwritten C++/HIP or assembly.
 
-```python
-class OnlineScheduler:
-    def __init__(self, total_signals, init_count=0):
-        self.total_signals = total_signals
-        self.current_signal_id = init_count
-        self.remaining = init_count
+FlyDSL gives us three practical advantages.
 
-    def release(self, count):
-        ...
+### 1. JIT specialization
 
-    def consume(self, count):
-        ...
-```
-
-It is used to emit scheduling annotations such as:
-
-```python
-rocdl.sched_vmem(...)
-rocdl.sched_dsrd(...)
-rocdl.sched_dswr(...)
-rocdl.sched_mfma(...)
-rocdl.sched_barrier(0)
-```
-
-The idea is to interleave:
+The kernel is compiled with parameters such as:
 
 ```text
-global memory operations
-LDS reads
-LDS writes
-MFMA instructions
+dtype
+N
+K
+TILE_M / TILE_N / TILE_K
+SPLIT_K
+BLOCK_M_WARPS
+BLOCK_N_WARPS
+BLOCK_K_WARPS
+B_TO_LDS
+HAS_BIAS
 ```
 
-so that MFMA latency and memory latency are hidden as much as possible.
+This is important because decode GEMM is shape-sensitive.
 
-For example, in the `B_TO_LDS=False` path, the scheduler distributes VMEM operations and MFMA operations:
-
-```python
-AVG_MFMA_COUNT = (MFMA_TOTAL + LDG_TOTAL - 1) // LDG_TOTAL
-
-for i in range_constexpr(LDG_TOTAL):
-    rocdl.sched_vmem(ldg_.consume(1))
-    rocdl.sched_mfma(mfma_.consume(AVG_MFMA_COUNT))
-```
-
-This is not about abstract compiler elegance. It is about giving the backend enough structure to keep the matrix engine busy while memory operations are in flight.
-
----
-
-## Epilogue: Slice-K Reduction and Split-K Atomic Add
-
-After the MFMA loop, each warp writes its accumulator fragments to LDS:
-
-```python
-cs_[wid_k, lds_m_idx, lds_n_idx] = val
-```
-
-If Slice-K is disabled:
-
-```python
-cs_[0, m, n]
-```
-
-contains the full CTA result.
-
-If Slice-K is enabled, each `wid_k` stores a partial result:
-
-```python
-cs_[0, m, n]
-cs_[1, m, n]
-...
-cs_[BLOCK_K_WARPS - 1, m, n]
-```
-
-The epilogue then reduces them:
-
-```python
-vec = cs_.vec_load((0, m_local_idx, n_local_idx), LDG_VEC_SIZE)
-
-for ksi in range_constexpr(1, BLOCK_K_WARPS):
-    vec += cs_.vec_load((ksi, m_local_idx, n_local_idx), LDG_VEC_SIZE)
-```
-
-Then there are two cases.
-
-### Non-Split-K
-
-The reduced value is written directly:
-
-```python
-if HAS_BIAS:
-    vec += bias
-
-C_.vec_store(...)
-```
-
-### Split-K
-
-The CTA first waits until the output tile is initialized:
-
-```python
-split_k_barrier()
-```
-
-Then it atomically adds its partial result into global memory:
-
-```python
-llvm.AtomicRMWOp(
-    llvm.AtomicBinOp.fadd,
-    pair_ptr_v,
-    pair_v,
-    llvm.AtomicOrdering.monotonic,
-    syncscope="agent",
-    alignment=4,
-)
-```
-
-The atomic is performed on `vec2` chunks of the output dtype.
-
-This gives the final hierarchy:
+A shape like:
 
 ```text
-MFMA accumulates into FP32 registers
-    ↓
-per-warp partials are written to LDS
-    ↓
-Slice-K partials are reduced inside CTA
-    ↓
-Split-K partials are reduced through global atomic fadd
+M=1, N=5120, K=2880
 ```
+
+needs a different strategy from:
+
+```text
+M=128, N=2880, K=2048
+```
+
+With FlyDSL, the same source can generate multiple specialized kernels.
+
+### 2. Split-K/Slice-K logic stays readable
+
+The Split-K semaphore protocol, LDS Slice-K reduction, and global atomic accumulation are all expressed at the DSL level.
+
+That means the code can still be reasoned about as a tiled GEMM, instead of becoming a maze of pointer arithmetic and inline assembly.
+
+### 3. Low-level control is still available
+
+The kernel still uses low-level AMD operations where needed:
+
+- MFMA intrinsics.
+- async global-to-LDS copy.
+- explicit scheduling hints.
+- inline global load/store instructions.
+- atomic add for Split-K accumulation.
+
+So FlyDSL gives a useful middle ground:
+
+```text
+higher-level structure + low-level hardware control
+```
+
+That is exactly what this kind of decode GEMM needs.
 
 ---
 
-## Why Bias Handling Is Different in Split-K
+## Kernel-Level Results
 
-For non-Split-K, bias is added in the epilogue:
+On GPT-OSS BF16 GEMM shapes, the tuned path mixes several backends: existing ASM kernels, Triton/native kernels, and the new FlyDSL skinny/Split-K kernels.
 
-```python
-vec = vec + bias_vec
-C_.vec_store(...)
-```
+The important point is not that FlyDSL wins every shape. It does not. The important point is that it fills holes in the existing solution space, especially for small-`M`, large-`K` decode GEMMs.
 
-For Split-K, bias must be added exactly once, not once per K split.
+Representative improvements include:
 
-Therefore the kernel initializes `C` with bias in `zero_c()` only for `ks_idx == 0`:
-
-```python
-if HAS_BIAS:
-    init_vec = BIAS_.vec_load(...)
-else:
-    init_vec = zero_vec
-
-C = init_vec
-```
-
-Then every Split-K CTA atomically adds only its GEMM partial.
-
-This avoids double-counting bias.
-
----
-
-## GPT-OSS Decode Results
-
-This kernel work was motivated by end-to-end serving behavior, not only microbenchmark TFLOPS.
-
-For GPT-OSS-120B, replacing/tuning the decode GEMM path improved serving throughput across several TP/MCC configurations.
-
-| Config | Reference Avg tok/s | Optimized Avg tok/s | Speedup |
+| Shape `(M,N,K)` | Before | After | Latency improvement |
 |---|---:|---:|---:|
-| TP1-MCC4  | 8,262.16 | 8,482.45 | **1.027×** |
-| TP1-MCC8  | 13,980.48 | 14,446.98 | **1.033×** |
+| `(1,128,2880)` | ASM 4.956 us | skinny 4.391 us | **1.13×** |
+| `(1,640,2880)` | ASM 7.874 us | FlyDSL 6.957 us | **1.13×** |
+| `(1,2560,2880)` | ASM 9.677 us | FlyDSL 7.900 us | **1.23×** |
+| `(1,2880,2048)` | ASM 9.092 us | FlyDSL 6.097 us | **1.49×** |
+| `(1,2880,4096)` | Triton 10.087 us | FlyDSL 7.827 us | **1.29×** |
+| `(1,5120,2880)` | ASM 11.551 us | FlyDSL 9.421 us | **1.23×** |
+| `(32,2880,2048)` | ASM 9.267 us | FlyDSL 7.948 us | **1.17×** |
+
+There are also shapes where ASM or Triton remains better, so the final system uses tuning and dispatch selection rather than forcing one kernel everywhere.
+
+That is the right strategy for decode: use the best implementation per shape.
+
+---
+
+## Comparison with hipBLAS / Reference Paths
+
+For several GFX950 decode-oriented shapes, the optimized path improves over the reference path, especially in graph mode and small-`M` cases.
+
+Selected results:
+
+| Mode | dtype | M | N | K | Speedup |
+|---|---|---:|---:|---:|---:|
+| eager | FP16 | 32 | 384 | 7168 | **1.606×** |
+| eager | BF16 | 32 | 384 | 7168 | **1.709×** |
+| eager | FP16 | 32 | 384 | 16384 | **1.240×** |
+| eager | BF16 | 32 | 384 | 16384 | **1.272×** |
+| eager | FP16 | 8 | 5120 | 2880 | **1.139×** |
+| eager | BF16 | 8 | 5120 | 2880 | **1.111×** |
+| graph | FP16 | 32 | 384 | 7168 | **2.393×** |
+| graph | BF16 | 32 | 384 | 7168 | **1.770×** |
+| graph | FP16 | 32 | 384 | 16384 | **1.470×** |
+| graph | BF16 | 32 | 384 | 16384 | **1.439×** |
+
+Not every shape improves. For example, wide-`N` shapes such as `M=32, N=7168, K=2048` are still better handled by other kernels in the current tuning set.
+
+That is expected. Mixed Split-K + Slice-K is aimed primarily at the skinny/small-`M` decode regime.
+
+---
+
+## End-to-End GPT-OSS-120B Result
+
+The kernel-level improvements translate into measurable serving gains.
+
+For GPT-OSS-120B, the optimized GEMM dispatch improves total token throughput across several tensor-parallel and max-concurrency settings:
+
+| Config | Ref Avg tok/s | Opt Avg tok/s | Speedup |
+|---|---:|---:|---:|
+| TP1-MCC4 | 8,262.16 | 8,482.45 | **1.027×** |
+| TP1-MCC8 | 13,980.48 | 14,446.98 | **1.033×** |
 | TP1-MCC16 | 21,636.85 | 22,067.23 | **1.020×** |
 | TP1-MCC32 | 31,782.37 | 31,884.19 | **1.003×** |
-| TP2-MCC4  | 9,286.73 | 9,963.61 | **1.073×** |
-| TP2-MCC8  | 16,117.64 | 16,415.76 | **1.018×** |
+| TP2-MCC4 | 9,286.73 | 9,963.61 | **1.073×** |
+| TP2-MCC8 | 16,117.64 | 16,415.76 | **1.018×** |
 | TP2-MCC16 | 27,030.60 | 27,897.37 | **1.032×** |
 | TP2-MCC32 | 35,261.69 | 36,825.58 | **1.044×** |
 
-The largest gain in this table is TP2-MCC4:
-
-```text
-9,286.73 tok/s → 9,963.61 tok/s
-+7.29%
-```
-
-A single benchmark run also showed the same direction:
-
-```text
-Before:
-Total token throughput:  9287.28 tok/s
-Mean TPOT:               3.82 ms
-Mean E2EL:               473.21 ms
-
-After:
-Total token throughput:  10049.67 tok/s
-Mean TPOT:               3.62 ms
-Mean E2EL:               437.30 ms
-```
-
-That is the real target: lower decode latency and higher serving throughput.
-
----
-
-## GPT-OSS BF16 GEMM Tuning Examples
-
-The GPT-OSS BF16 decode shapes show why this kernel matters. Many of the important shapes have small `M`, large `K`, and moderate-to-large `N`.
-
-Here are representative before/after examples from the tuning data.
-
-| Shape `(M,N,K)` | Before | After | Improvement |
-|---|---:|---:|---:|
-| `(1,128,2880)` | 4.9558 µs | 4.3907 µs | **1.13×** |
-| `(4,128,2880)` | 4.9687 µs | 4.6178 µs | **1.08×** |
-| `(8,128,2880)` | 4.9927 µs | 4.6295 µs | **1.08×** |
-| `(1,640,2880)` | 7.8743 µs | 6.9570 µs | **1.13×** |
-| `(2,640,2880)` | 7.8652 µs | 6.7037 µs | **1.17×** |
-| `(1,2560,2880)` | 9.6772 µs | 7.8998 µs | **1.22×** |
-| `(2,2560,2880)` | 9.8371 µs | 7.9753 µs | **1.23×** |
-| `(4,2560,2880)` | 9.8551 µs | 8.0194 µs | **1.23×** |
-| `(1,2880,2048)` | 9.0917 µs | 6.0971 µs | **1.49×** |
-| `(2,2880,2048)` | 9.2607 µs | 6.4071 µs | **1.45×** |
-| `(1,2880,4096)` | 10.0871 µs | 7.8270 µs | **1.29×** |
-| `(2,2880,4096)` | 9.6663 µs | 8.1896 µs | **1.18×** |
-| `(1,5120,2880)` | 11.5513 µs | 9.4214 µs | **1.23×** |
-| `(2,5120,2880)` | 11.4061 µs | 9.2631 µs | **1.23×** |
-
-The tuned choices are not always the same implementation. Some shapes select existing ASM kernels, some select Triton/native paths, and many skinny shapes select FlyDSL variants such as:
-
-```text
-flydsl_gemm2_abf16_wbf16_bf16_t16x128x64_split_k9_...
-flydsl_gemm2_abf16_wbf16_bf16_t16x64x256_split_k4_...
-flydsl_gemm2_abf16_wbf16_bf16_t32x64x64_split_k9_...
-```
-
-That is the right outcome. The point is not that one kernel wins every shape. The point is that decode GEMM needs a shape-aware portfolio, and mixed Split-K/Slice-K fills an important gap for small-`M` BF16 GEMMs.
-
----
-
-## What the Kernel Is Optimizing For
-
-It is useful to state this explicitly.
-
-This kernel is **not** primarily optimized for:
-
-```text
-4096 × 4096 × 4096 square GEMM peak TFLOPS
-```
-
-It is optimized for shapes like:
-
-```text
-M = 1, 2, 4, 8, 16, 32, 64, 128
-N = hundreds to tens of thousands
-K = hundreds to tens of thousands
-dtype = BF16/FP16
-```
-
-These are the shapes that appear in LLM decode.
-
-For these shapes, the bottleneck is often not “can one CTA reach peak MFMA throughput?” The bottleneck is more basic:
-
-```text
-Can we create enough useful parallel work to occupy the GPU?
-```
-
-Split-K and Slice-K are direct answers to that question.
-
----
-
-## Design Tradeoffs
-
-Mixed Split-K/Slice-K is not free.
-
-### Benefits
-
-It increases parallelism when `M × N` tiling is insufficient.
-
-It improves decode GEMM latency for small-`M` shapes.
-
-It allows separate tuning of:
-
-```text
-CTA-level K parallelism:   SPLIT_K
-warp-level K parallelism:  BLOCK_K_WARPS
-```
-
-It supports optional bias fusion.
-
-It works for BF16 and FP16.
-
-It can choose whether B should be staged through LDS.
-
-### Costs
-
-Split-K requires global atomic accumulation.
-
-Split-K requires output initialization and synchronization through semaphore/signal.
-
-Slice-K requires extra LDS space for partial C tiles.
-
-Slice-K requires an intra-CTA reduction in the epilogue.
-
-Too much Split-K can become atomic-bound.
-
-Too much Slice-K can increase LDS pressure and reduce occupancy.
-
-Therefore the right configuration is shape-dependent. For one shape, `split_k=9` may be best. For another, `split_k=4` or `split_k=1` may be better. For some shapes, a conventional ASM/Triton/native kernel may still win.
-
-The kernel is designed to be part of a tuning space, not a universal replacement for every GEMM.
-
----
-
-## Mental Model for Tuning
-
-A useful way to tune this kernel is:
-
-### If `M` is tiny and `N` is also small
-
-Example:
-
-```text
-M = 1
-N = 128
-K = 2880
-```
-
-The `M × N` grid is very small. Use Split-K aggressively to create more CTAs.
-
-### If `M` is tiny and `N` is moderate or large
-
-Example:
-
-```text
-M = 1
-N = 2560
-K = 2880
-```
-
-There is more N parallelism, but still not enough. Split-K remains useful. A narrow `TILE_M` such as `16` or `32` can reduce wasted work.
-
-### If `K` is large
-
-Example:
-
-```text
-K = 4096, 7168, 8192, 16384, 28672
-```
-
-K parallelism becomes increasingly attractive. Both Split-K and Slice-K can help.
-
-### If `M` becomes larger
-
-Example:
-
-```text
-M = 128, 256, 512
-```
-
-The normal `M × N` grid becomes healthier. Split-K may need to decrease, and conventional kernels may become competitive again.
-
----
-
-## Why This Matters for Serving
-
-In isolation, a single GEMM improvement of a few microseconds may look small.
-
-But decode repeats these operations for every generated token, across many layers, and across many concurrent requests. Small improvements in the decode GEMM path can show up as measurable improvements in:
-
-```text
-TPOT  — time per output token
-ITL   — inter-token latency
-E2EL  — end-to-end latency
-tok/s — serving throughput
-```
-
-That is exactly what the GPT-OSS results show.
-
-The tuned GEMM path improved total token throughput by up to:
-
-```text
-+7.29%
-```
-
-in the measured GPT-OSS-120B TP2-MCC4 configuration, while also reducing latency metrics in the detailed benchmark run.
-
-This is the right success metric for this work.
-
-Not peak TFLOPS.
-
-Decode throughput.
-
----
-
-## Summary
-
-This FlyDSL kernel implements a decode-oriented BF16/FP16 GEMM for AMD GPUs. Its core idea is to recover parallelism for skinny LLM decode GEMMs by combining:
-
-```text
-Split-K: CTA-level K parallelism
-Slice-K: warp-group-level K parallelism inside one CTA
-```
-
-The kernel uses:
-
-- MFMA FP32 accumulation for FP16/BF16 inputs
-- architecture-specific MFMA selection
-- LDS staging for A and optionally B
-- async global-to-LDS copy on newer architectures
-- XOR-based LDS swizzling
-- double-buffered K pipeline
-- explicit scheduling annotations
-- optional bias fusion
-- LDS reduction for Slice-K
-- global atomic reduction for Split-K
-
-The motivation is grounded in real model shapes from GPT-OSS, DeepSeek V3, GLM5, Kimi K2, Llama 70B/450B, and Qwen32B, where decode GEMMs frequently have small `M` and large `N/K`.
-
-The GPT-OSS-120B serving results confirm that this is not just a microbenchmark optimization. The tuned path improves end-to-end serving throughput across TP/MCC configurations, with measured speedups up to **1.073×**.
-
-The lesson is simple:
-
-For LLM decode, the best GEMM kernel is not always the one that wins the square-GEMM peak-TFLOPS chart. It is the one that exposes enough parallelism for the actual decode shapes the model runs every token.# Mixed Split-K + Slice-K GEMM: Optimizing BF16 Decode GEMM for Real LLM Serving
-
-Peak square-GEMM TFLOPS is not the target of this kernel.
-
-The target is **large-language-model decode**.
-
-During prefill, GEMM shapes usually have large `M`, and conventional high-throughput GEMM kernels can keep the GPU busy. During decode, however, the GEMMs often look very different:
-
-```text
-C[M, N] = A[M, K] @ B[N, K]^T
-```
-
-where `M` is the number of active decode tokens. In real serving workloads, `M` is often small: `1`, `2`, `4`, `8`, `16`, `32`, `64`, `128`, or a few hundred. `N` and `K` remain large model dimensions.
-
-That creates a very different performance problem.
-
-A normal GEMM kernel gets parallelism from the `M × N` output tile grid. But if `M` is tiny, the grid may not generate enough CTAs to fill a large GPU. Even if the GEMM has plenty of arithmetic along `K`, the hardware can sit underutilized because there are not enough independent workgroups.
-
-The kernel discussed in this post addresses that issue by combining two forms of K-dimension parallelism:
-
-```text
-Split-K: CTA-level K parallelism
-Slice-K: warp-group-level K parallelism inside one CTA
-```
-
-Together, they form a **mixed Split-K + Slice-K** strategy for skinny BF16/FP16 GEMMs used in LLM decode.
-
-The implementation is written in FlyDSL and targets AMD GPUs through ROCm/ROCDL primitives. It uses MFMA instructions, LDS staging, async global-to-LDS copy, LDS swizzling, software pipelining, explicit scheduling annotations, optional bias fusion, LDS reduction, and global atomic reduction.
-
----
-
-## Why Decode GEMM Needs a Different Optimization Target
-
-A traditional GEMM optimization story often starts with a large square shape such as:
-
-```text
-M = 4096
-N = 4096
-K = 8192
-```
-
-That is useful for measuring peak compute throughput, but it is not representative of the hardest decode GEMMs in LLM serving.
-
-Decode GEMMs are often skinny:
-
-```text
-M = 1..128
-N = hundreds to tens of thousands
-K = hundreds to tens of thousands
-dtype = BF16 or FP16
-```
-
-For example, GPT-OSS decode includes shapes such as:
-
-```text
-M = 1, 2, 4, ..., 256
-N = 128, 640, 2560, 2880, 5120
-K = 512, 2048, 2880, 4096
-bias = True
-dtype = BF16
-```
-
-DeepSeek V3 includes decode-relevant BF16 shapes such as:
-
-```text
-M = 1, 2, 4, ..., 256
-N = 256, 2112, 3072, 7168, 16160
-K = 1536, 2048, 7168
-```
-
-Other model families show the same pattern.
-
-| Model family | Decode-relevant GEMM pattern |
-|---|---|
-| DeepSeek V3 | `M = 1..256`, `N ∈ {256, 2112, 3072, 7168, 16160}`, `K ∈ {1536, 2048, 7168}` |
-| GPT-OSS | `M = 1..256`, `N ∈ {128, 640, 2560, 2880, 5120}`, `K ∈ {512, 2048, 2880, 4096}`, bias enabled |
-| GLM5 | small decode `M` plus large prefill `M`; `N` ranges from `32` to `38720` |
-| Kimi K2 | many fine-grained shapes such as `M = 8..512`, `N = 384/1024/2112/7168`, `K = 512/7168` |
-| Llama 70B | `M = 1..32768`, decode cases around `N/K = 8192`, `10240`, `14336`, `57344`, etc. |
-| Llama 450B | `M = 1..32768`, large `N/K`, including `N = 2304..53248`, `K = 2048..26624` |
-| Qwen32B | `M = 1..32768`, `N = 100..51200`, `K = 640..25600` |
-
-The important observation is simple:
-
-> In decode, `M × N` tiling alone often does not expose enough parallelism. We need to extract parallelism from `K`.
-
-That is the motivation for mixed Split-K + Slice-K.
-
----
-
-## Kernel Interface
-
-The kernel computes:
-
-```text
-C[M, N] = A[M, K] @ B[N, K]^T
-```
-
-with:
-
-- `A`: `[M, K]`
-- `B`: `[N, K]`
-- `C`: `[M, N]`
-- input dtype: FP16 or BF16
-- accumulation dtype: FP32
-- output dtype: FP16 or BF16
-- optional bias
-- runtime dynamic `M`
-- compile-time specialized `N` and `K`
-
-The generator entry point is:
-
-```python
-compile_hgemm_kernel(
-    dtype,
-    n,
-    k,
-    TILE_M=128,
-    TILE_N=128,
-    TILE_K=64,
-    SPLIT_K=1,
-    BLOCK_M_WARPS=2,
-    BLOCK_N_WARPS=2,
-    BLOCK_K_WARPS=1,
-    B_TO_LDS=False,
-    HAS_BIAS=False,
-)
-```
-
-The main tuning parameters are:
-
-| Parameter | Meaning |
-|---|---|
-| `TILE_M` | CTA tile size along `M` |
-| `TILE_N` | CTA tile size along `N` |
-| `TILE_K` | K tile size per main-loop iteration |
-| `SPLIT_K` | number of CTA-level K partitions |
-| `BLOCK_M_WARPS` | number of warp groups along `M` |
-| `BLOCK_N_WARPS` | number of warp groups along `N` |
-| `BLOCK_K_WARPS` | number of warp groups along `K` inside one CTA |
-| `B_TO_LDS` | whether to stage `B` through LDS |
-| `HAS_BIAS` | whether bias is fused |
-
-The launch grid is:
-
-```python
-grid = (ceil(M / BLOCK_M) * N_BLOCKS, SPLIT_K, 1)
-```
-
-where:
-
-```python
-N_BLOCKS = n // TILE_N
-```
-
-The `x` dimension covers normal `M × N` tiling. The `y` dimension is the Split-K dimension.
-
----
-
-## The Core Idea: Mixed K Parallelism
-
-The kernel has two K-parallel mechanisms.
-
-### Split-K: CTA-Level K Parallelism
-
-Split-K divides the full K dimension across multiple CTAs.
-
-The code computes:
-
-```python
-ks = k // SPLIT_K
-ks_begin = block_idx.y * ks
-```
-
-Each Split-K CTA computes only:
-
-```text
-[block_idx.y * ks, (block_idx.y + 1) * ks)
-```
-
-This multiplies the number of CTAs by `SPLIT_K`.
-
-For skinny decode GEMM, this matters because the original `M × N` tile grid may be too small to occupy the GPU. Split-K creates additional independent workgroups from the K dimension.
-
-The cost is that multiple CTAs now produce partial sums for the same output tile. The kernel handles this by:
-
-1. Initializing `C` once.
-2. Computing partial K sums in each Split-K CTA.
-3. Accumulating partial results into `C` using global atomic floating-point add.
-4. Using a semaphore/signal pair to ensure initialization happens before accumulation.
-
-When Split-K is enabled:
-
-```python
-if IS_SPLIT_K:
-    zero_c()
-```
-
-Only the first K split initializes the output tile:
-
-```python
-cond_ks0 = ks_idx == 0
-```
-
-If bias is enabled, the initialized value is the bias vector. Otherwise, it is zero.
-
-Then thread 0 writes a signal:
-
-```python
-global_store_dword signal[signal_idx], 1
-```
-
-Other Split-K CTAs spin until the signal becomes visible. After that, each CTA atomically adds its partial result into `C`.
-
-This global reduction is not free, but for small-`M` decode GEMMs, the extra parallelism often outweighs the atomic overhead.
-
----
-
-### Slice-K: Warp-Level K Parallelism Inside One CTA
-
-Slice-K divides the K work inside one CTA across multiple warp groups.
-
-It is enabled when:
-
-```python
-BLOCK_K_WARPS > 1
-```
-
-The code defines:
-
-```python
-K_SLICE = BLOCK_K // BLOCK_K_WARPS
-```
-
-Each warp group gets a different K slice:
-
-```python
-wid_k = wid // BLOCK_MN_WARPS
-warp_k_slice_base = wid_k * K_SLICE
-```
-
-For example:
-
-```text
-BLOCK_K = 64
-BLOCK_K_WARPS = 2
-```
-
-means:
-
-```text
-K_SLICE = 32
-```
-
-Each K warp group computes a partial result for the same `M × N` tile, but over a different K slice.
-
-Those partial results are written to LDS:
-
-```python
-cs_[wid_k, m, n] = partial_value
-```
-
-Then the epilogue reduces them:
-
-```python
-vec = cs_.vec_load((0, m_local_idx, n_local_idx), LDG_VEC_SIZE)
-
-for ksi in range_constexpr(1, BLOCK_K_WARPS):
-    vec += cs_.vec_load((ksi, m_local_idx, n_local_idx), LDG_VEC_SIZE)
-```
-
-So Slice-K performs an intra-CTA reduction through LDS.
-
-When combined with Split-K, the reduction hierarchy becomes:
-
-```text
-MFMA accumulates into FP32 registers
-    ↓
-Slice-K partials are written to LDS
-    ↓
-Slice-K partials are reduced inside CTA
-    ↓
-Split-K partials are accumulated through global atomic fadd
-```
-
-This is the mixed Split-K + Slice-K design.
-
----
-
-## Why This Helps Skinny Decode GEMM
-
-For a conventional tiled GEMM, parallelism comes mainly from:
-
-```text
-number of CTAs ≈ ceil(M / TILE_M) × ceil(N / TILE_N)
-```
-
-If `M = 1` and `N = 128`, this can be one CTA or a small handful of CTAs.
-
-That is not enough.
-
-Mixed Split-K + Slice-K adds two more knobs:
-
-```text
-CTA-level parallelism:
-    SPLIT_K
-
-warp-group-level parallelism:
-    BLOCK_K_WARPS
-```
-
-For shapes such as:
-
-```text
-M = 1
-N = 128
-K = 2880
-```
-
-or:
-
-```text
-M = 1
-N = 2880
-K = 4096
-```
-
-the K dimension contains a lot of work. The kernel turns that K work into additional parallel execution.
-
-That is the key decode-specific insight.
-
----
-
-## MFMA Backend
-
-The kernel supports FP16 and BF16.
-
-On `gfx942`, it uses a `16×16×16` MFMA shape:
-
-```python
-WMMA_IMPL = WmmaHalf_m16n16k16(dtype)
-DMA_BYTES = 4
-MFMA_PER_WARP_K = 2
-ASYNC_COPY = False
-```
-
-On newer architectures such as `gfx950`, it uses a `16×16×32` MFMA shape:
-
-```python
-WMMA_IMPL = WmmaHalf_m16n16k32(dtype)
-DMA_BYTES = 16
-MFMA_PER_WARP_K = 1
-ASYNC_COPY = True
-```
-
-The FP16 path uses:
-
-```python
-rocdl.mfma_f32_16x16x16f16
-rocdl.mfma_f32_16x16x32_f16
-```
-
-The BF16 path uses:
-
-```python
-rocdl.mfma_f32_16x16x16bf16_1k
-rocdl.mfma_f32_16x16x32_bf16
-```
-
-Accumulation is FP32:
-
-```python
-acc_init = arith.constant_vector(0.0, T.vec(WMMA_C_FRAG_VALUES, T.f32))
-```
-
-The final output is converted back to the target dtype:
-
-```python
-val = val.truncf(dtype_)
-```
-
----
-
-## LDS Staging and XOR Swizzle
-
-The kernel stages `A` through LDS and can optionally stage `B` through LDS.
-
-The LDS layout uses an XOR swizzle:
-
-```python
-def swizzle_xor16(row, col_in_bytes, k_blocks16):
-    return col_in_bytes ^ ((row % k_blocks16) * 16)
-```
-
-This swizzle is applied when storing to LDS and when loading MFMA fragments from LDS.
-
-For `A`:
-
-```python
-col_in_bytes = k_local_idx * DTYPE_BYTES
-col_in_bytes = swizzle_xor16(m_local_idx, col_in_bytes, k_blocks16)
-as_.vec_store(...)
-```
-
-For `B`, when `B_TO_LDS=True`:
-
-```python
-col_in_bytes = k_local_idx * DTYPE_BYTES
-col_in_bytes = swizzle_xor16(n_local_idx, col_in_bytes, k_blocks16)
-bs_.vec_store(...)
-```
-
-The purpose is to reduce LDS bank conflicts during fragment loads.
-
-MFMA consumes data in a lane-structured pattern. A naive LDS layout can map many lanes to the same bank. The XOR swizzle spreads those accesses across banks while keeping address calculation cheap.
-
----
-
-## Async Global-to-LDS Copy
-
-On architectures where async copy is enabled, the kernel uses direct global-to-LDS movement:
-
-```python
-rocdl.raw_ptr_buffer_load_lds(...)
-```
-
-For `A`:
-
-```python
-ldg_sts_a_async(k_offset, lds_stage)
-```
-
-For `B`, when staged through LDS:
-
-```python
-ldg_sts_b_async(k_offset, lds_stage)
-```
-
-The kernel uses two LDS stages:
-
-```python
-STAGES = 2
-```
-
-The main loop alternates between:
-
-```text
-current_stage
-next_stage = 1 - current_stage
-```
-
-The pipeline is:
-
-```text
-while computing current K tile:
-    asynchronously load the next K tile into the other LDS stage
-```
-
-This hides global-memory latency behind MFMA work.
-
----
-
-## B Path: Direct Load or LDS Staging
-
-The kernel supports two B-loading strategies.
-
-### `B_TO_LDS=False`
-
-Only `A` is staged through LDS. `B` fragments are loaded directly from global memory:
-
-```python
-b_frags = ldg_matrix_b(k_offset)
-```
-
-This can work well for skinny decode shapes where the reuse of `B` inside one CTA is limited and LDS staging would add unnecessary synchronization and LDS pressure.
-
-### `B_TO_LDS=True`
-
-Both `A` and `B` are staged through LDS:
-
-```python
-ldg_sts_a_async(...)
-ldg_sts_b_async(...)
-b_frags = lds_matrix_b(...)
-```
-
-This can be better for shapes where `B` reuse and memory scheduling justify the extra LDS traffic.
-
-The right choice is shape-dependent. The tuning system can select either path.
-
----
-
-## The Hot Loop
-
-The core computation is a double-buffered K loop.
-
-For `B_TO_LDS=True`, the loop looks conceptually like:
-
-```python
-a_frag = lds_matrix_a(current_stage)
-
-ldg_sts_a_async(k_offset + BLOCK_K, next_stage)
-ldg_sts_b_async(k_offset + BLOCK_K, next_stage)
-
-c_frags_new = block_mma_sync(a_frag, b_frags, c_frags)
-
-gpu.barrier()
-
-b_frags_next = lds_matrix_b(next_stage)
-```
-
-For `B_TO_LDS=False`:
-
-```python
-ldg_sts_a_async(k_offset + BLOCK_K, next_stage)
-b_frags_next = ldg_matrix_b(k_offset + BLOCK_K)
-
-c_frags = block_mma_sync(a_frags, b_frags, c_frags)
-
-gpu.barrier()
-
-a_frags_next = lds_matrix_a(next_stage)
-```
-
-The MFMA loop itself is:
-
-```python
-for kk in range_constexpr(WARP_K_STEPS):
-    for ii in range_constexpr(WARP_M_STEPS):
-        a_frag = a_frags[kk * WARP_M_STEPS + ii]
-
-        for jj in range_constexpr(WARP_N_STEPS):
-            b_frag = b_frags[kk * WARP_N_STEPS + jj]
-            c_frags_new[c_idx] = WMMA_IMPL(a_frag, b_frag, c_frags_new[c_idx])
-```
-
-Each warp group computes a local `WARP_M × WARP_N × K_SLICE` tile.
-
----
-
-## Explicit Instruction Scheduling
-
-The kernel contains a small online scheduler:
-
-```python
-class OnlineScheduler:
-    def __init__(self, total_signals: int, init_count: int = 0):
-        self.total_signals = total_signals
-        self.current_signal_id = init_count
-        self.remaining = init_count
-
-    def release(self, count: int):
-        ...
-
-    def consume(self, count: int):
-        ...
-```
-
-It is used to emit scheduling annotations:
-
-```python
-rocdl.sched_vmem(...)
-rocdl.sched_dsrd(...)
-rocdl.sched_dswr(...)
-rocdl.sched_mfma(...)
-rocdl.sched_barrier(0)
-```
-
-The purpose is to interleave:
-
-```text
-VMEM operations
-LDS reads
-LDS writes
-MFMA instructions
-```
-
-so that memory latency and LDS latency are hidden behind matrix-engine work.
-
-In the `B_TO_LDS=False` path, the scheduler distributes VMEM operations and MFMA operations:
-
-```python
-AVG_MFMA_COUNT = (MFMA_TOTAL + LDG_TOTAL - 1) // LDG_TOTAL
-
-for i in range_constexpr(LDG_TOTAL):
-    rocdl.sched_vmem(ldg_.consume(1))
-    rocdl.sched_mfma(mfma_.consume(AVG_MFMA_COUNT))
-```
-
-This is important because decode GEMM is often latency-sensitive. A few microseconds per GEMM matter when the model executes these kernels repeatedly for every generated token.
-
----
-
-## Split-K Synchronization and Bias Handling
-
-Split-K introduces a subtle correctness issue: bias must be added exactly once.
-
-If `SPLIT_K=1`, bias can be added in the epilogue:
-
-```python
-if HAS_BIAS:
-    bias_vec = BIAS_.vec_load(...)
-    vec = vec + bias_vec
-
-C_.vec_store(...)
-```
-
-But if `SPLIT_K>1`, adding bias in every K split would double-count it.
-
-So the Split-K path initializes `C` only once, in the first split:
-
-```python
-if ks_idx == 0:
-    C = bias or zero
-```
-
-Then every split atomically adds only its GEMM partial.
-
-The synchronization sequence is:
-
-1. First K split initializes `C`.
-2. First K split writes `signal = 1`.
-3. Other K splits spin until `signal == 1`.
-4. All K splits atomically add their partial results.
-5. The last arriving split resets the semaphore and signal.
-
-This is implemented using the `semaphore` and `signal` tensors.
-
----
-
-## GPT-OSS End-to-End Serving Results
-
-The goal of this work is end-to-end decode throughput, not isolated peak TFLOPS.
-
-For GPT-OSS-120B, tuning the BF16 decode GEMM path improved serving throughput across TP/MCC configurations.
-
-| Config | Reference Avg tok/s | Optimized Avg tok/s | Speedup |
-|---|---:|---:|---:|
-| TP1-MCC4  | 8,262.16 | 8,482.45 | **1.027×** |
-| TP1-MCC8  | 13,980.48 | 14,446.98 | **1.033×** |
-| TP1-MCC16 | 21,636.85 | 22,067.23 | **1.020×** |
-| TP1-MCC32 | 31,782.37 | 31,884.19 | **1.003×** |
-| TP2-MCC4  | 9,286.73 | 9,963.61 | **1.073×** |
-| TP2-MCC8  | 16,117.64 | 16,415.76 | **1.018×** |
-| TP2-MCC16 | 27,030.60 | 27,897.37 | **1.032×** |
-| TP2-MCC32 | 35,261.69 | 36,825.58 | **1.044×** |
-
-The largest measured gain in this table is:
-
-```text
-TP2-MCC4:
-9,286.73 tok/s → 9,963.61 tok/s
-+7.29%
-```
-
-A detailed benchmark run showed the same direction:
+A concrete TP2-MCC4 run improved:
 
 | Metric | Before | After |
 |---|---:|---:|
-| Total token throughput | 9,287.28 tok/s | 10,049.67 tok/s |
-| Output token throughput | 844.30 tok/s | 913.61 tok/s |
+| Total token throughput | 9,287 tok/s | 10,050 tok/s |
+| Output token throughput | 844 tok/s | 914 tok/s |
 | Mean TTFT | 94.98 ms | 79.05 ms |
 | Mean TPOT | 3.82 ms | 3.62 ms |
-| Mean ITL | 3.82 ms | 3.62 ms |
-| Mean E2EL | 473.21 ms | 437.30 ms |
-| P99 E2EL | 485.53 ms | 456.54 ms |
+| Mean E2E latency | 473.21 ms | 437.30 ms |
 
-This is the success metric that matters for serving:
-
-```text
-lower TPOT
-lower ITL
-lower E2E latency
-higher token throughput
-```
+This is the key result: the optimization is visible at the model-serving level, not just in isolated GEMM microbenchmarks.
 
 ---
 
-## GPT-OSS BF16 GEMM Tuning Examples
+## Takeaways
 
-The GPT-OSS BF16 tuning data shows why shape-specific decode GEMM kernels are useful.
+The main lesson is that decode GEMM needs a different optimization target from peak GEMM.
 
-Representative before/after examples:
+For large square GEMMs, the goal is usually to maximize MFMA efficiency inside a large, regular tile.
 
-| Shape `(M,N,K)` | Before | After | Improvement |
+For decode GEMMs, the challenge is different:
+
+```text
+small M
+large K
+irregular N
+not enough workgroups
+high launch/overhead sensitivity
+shape-specific best kernels
+```
+
+The mixed Split-K + Slice-K design addresses this by adding K-parallelism at two levels:
+
+```text
+Split-K: across workgroups
+Slice-K: inside a workgroup
+```
+
+The Split-K barrier protocol makes global accumulation safe.  
+The Slice-K LDS reduction reduces intra-block partials before global writeback.  
+FlyDSL makes the design easier to specialize, tune, and maintain than a pure C++/assembly implementation.
+
+This is not a universal GEMM replacement. It is a targeted decode GEMM path.
+
+And that is exactly why it matters.# Mixed Split-K + Slice-K GEMM: Optimizing for LLM Decode, Not Peak TFLOPS
+
+Most GEMM optimization stories start with a large square benchmark and end with a peak-TFLOPS number.
+
+This one does not.
+
+The motivation for this kernel is **large language model decode**, where GEMM shapes are often skinny, irregular, and dominated by small `M`. In decode, we frequently see `M=1`, `2`, `8`, `16`, `32`, or `64`, while `K` remains large and `N` varies by projection type. A kernel that is excellent for `4096×4096×8192` may still underutilize the GPU badly on these shapes.
+
+The kernel discussed here is a **mixed Split-K + Slice-K FP16/BF16 GEMM** written in **FlyDSL** for AMD GPUs. Its purpose is to improve decode-oriented GEMMs by creating more parallelism along the reduction dimension while keeping synchronization and accumulation overhead controlled.
+
+---
+
+## The Real Target: Decode GEMM Shapes
+
+In LLM decode, the matrix multiply usually looks like:
+
+```text
+C[M, N] = A[M, K] × B[N, K]^T
+```
+
+The problem is that `M` is often small.
+
+Across real model workloads, the shape distribution looks very different from large square GEMM benchmarks:
+
+| Model | Representative decode GEMM shapes |
+|---|---|
+| DeepSeek V3 | `M=1..256`, `N={256, 2112, 3072, 7168, 16160}`, `K={1536, 2048, 7168}` |
+| GPT-OSS-120B | `M=1..256`, `N={128, 640, 2560, 2880, 5120}`, `K={512, 2048, 2880, 4096}`, often with bias |
+| GLM-5 | `M={1,2,4,...,256}`, `N={32,128,256,2624,4096,6144,38720}`, `K={2048,3072,4096,6144}` |
+| Kimi K2 | many small or medium `M` cases such as `M=8..512`, with `N=384/1024/2112/7168`, `K=512/7168` |
+| Llama 70B / 450B | decode-critical cases include `M=1,16,32,64`, with large `N,K` such as `8192`, `16384`, `26624`, `57344` |
+| Qwen 32B | `M=1..32768`, `N={100,200,800,5120,6400,12800,51200}`, `K={640,1280,3200,5120,6400,25600}` |
+
+The key issue is GPU occupancy.
+
+For small `M`, a normal `M×N` tiling strategy may not launch enough workgroups to fill the GPU. Even if each workgroup is efficient, the whole device can be underutilized.
+
+So the design goal is:
+
+> Create more useful parallelism for small-`M`, large-`K` decode GEMMs without turning reduction overhead into the new bottleneck.
+
+That is where **Split-K** and **Slice-K** come in.
+
+---
+
+## Design Overview
+
+The kernel combines two levels of K-dimension parallelism:
+
+| Technique | Scope | Purpose |
+|---|---|---|
+| Split-K | Across workgroups | Increase grid-level parallelism when `M×N` does not provide enough work |
+| Slice-K | Inside one workgroup | Split the K tile across warp groups and reduce partials in LDS |
+| Mixed Split-K + Slice-K | Both | Improve small-`M` utilization while limiting global atomic pressure |
+
+The reduction hierarchy is:
+
+```text
+MFMA accumulators
+    ↓
+Slice-K partial reduction inside LDS
+    ↓
+Split-K global accumulation
+```
+
+This is the core idea.
+
+Instead of immediately sending every partial result to global memory, the kernel first reduces multiple K slices inside the workgroup through LDS. Only after that does Split-K accumulation happen globally.
+
+---
+
+## Split-K: More Workgroups for Small M
+
+Split-K divides the reduction dimension across workgroups:
+
+```text
+K = K0 + K1 + ... + Ksplit-1
+```
+
+Each Split-K workgroup computes a partial output tile:
+
+```text
+C_partial_i = A[:, Ki] × B[:, Ki]^T
+```
+
+Then all partial results are accumulated into the final `C`.
+
+This helps decode shapes such as:
+
+```text
+M=1,  N=2560, K=2880
+M=8,  N=5120, K=2880
+M=32, N=384,  K=7168
+M=32, N=2880, K=2048
+```
+
+where the normal tile grid is too small to saturate the GPU.
+
+However, Split-K introduces a correctness problem: multiple workgroups write to the same output tile. The kernel therefore needs a safe initialization and accumulation protocol.
+
+---
+
+## The Split-K Barrier Protocol
+
+The kernel uses two global buffers:
+
+```text
+signal[tile_id]
+semaphore[tile_id]
+```
+
+They implement a lightweight Split-K barrier.
+
+The protocol has three stages.
+
+### 1. Initialize C once
+
+Only the first Split-K partition initializes the output tile.
+
+If bias is enabled, it writes bias. Otherwise, it writes zero.
+
+```text
+if split_k_id == 0:
+    C = bias or 0
+    signal[tile_id] = 1
+```
+
+This avoids a race where another Split-K workgroup performs atomic add before `C` has been initialized.
+
+### 2. Other Split-K partitions wait
+
+All Split-K partitions wait until initialization is complete:
+
+```text
+while signal[tile_id] == 0:
+    spin
+```
+
+After the signal is visible, each partition can safely accumulate its partial result.
+
+### 3. The last partition resets the state
+
+Each Split-K workgroup increments the semaphore when it reaches the accumulation phase.
+
+The last arriving partition resets both buffers:
+
+```text
+semaphore[tile_id] = 0
+signal[tile_id] = 0
+```
+
+This keeps the protocol self-contained. No separate cleanup kernel is required.
+
+The resulting flow is:
+
+```text
+initialize C once
+wait for initialization
+atomic-add Split-K partials
+last Split-K partition cleans up
+```
+
+This barrier is one of the most important parts of the design. It makes Split-K usable inside a tuned decode GEMM path without adding extra launches.
+
+---
+
+## Slice-K: Reducing Inside the Workgroup
+
+Split-K works across workgroups. Slice-K works inside a workgroup.
+
+The kernel allows multiple warp groups to split the local `BLOCK_K` tile. Each K-slice computes a partial accumulator. These partials are written to LDS:
+
+```text
+LDS[slice_k_id, m, n] = partial C
+```
+
+Then the workgroup reduces them:
+
+```text
+C_tile = sum over slice_k_id
+```
+
+If Split-K is disabled, this reduced value is written directly to global memory.
+
+If Split-K is enabled, this reduced value becomes the workgroup’s Split-K partial and is accumulated globally with atomic add.
+
+This design is useful because it avoids sending every intra-workgroup K partial to global memory. LDS handles the first level of reduction, and global atomics are only used at the Split-K boundary.
+
+---
+
+## Memory Pipeline and LDS Layout
+
+The kernel follows a standard high-performance GEMM pipeline:
+
+1. Load A from global memory.
+2. Optionally stage B through LDS.
+3. Load MFMA fragments.
+4. Execute MFMA.
+5. Prefetch the next K block.
+6. Overlap global loads, LDS reads, and MFMA where possible.
+
+There are two main data paths:
+
+| Path | Description | When useful |
+|---|---|---|
+| A to LDS, B from global | Lower LDS usage, often good for skinny decode shapes |
+| A and B to LDS | More regular reuse, useful for selected shapes |
+
+The kernel also uses an XOR-based LDS swizzle to reduce bank conflicts. This matters because once the global-memory latency is hidden, LDS conflicts can become a major limiter.
+
+---
+
+## Why FlyDSL?
+
+The kernel is implemented in FlyDSL rather than handwritten C++/HIP for three reasons.
+
+### 1. Shape-specialized JIT
+
+Decode GEMM is highly shape-sensitive. A good kernel for:
+
+```text
+M=1, N=5120, K=2880
+```
+
+is not necessarily good for:
+
+```text
+M=128, N=2880, K=2048
+```
+
+FlyDSL lets us specialize on parameters such as:
+
+```text
+dtype
+N, K
+TILE_M, TILE_N, TILE_K
+SPLIT_K
+BLOCK_M_WARPS
+BLOCK_N_WARPS
+BLOCK_K_WARPS
+B_TO_LDS
+HAS_BIAS
+```
+
+This makes it practical to generate tuned variants for different decode shapes.
+
+### 2. Split-K and Slice-K remain readable
+
+The Split-K semaphore protocol, Slice-K LDS reduction, optional B-to-LDS path, and bias handling are all expressed at the DSL level.
+
+In handwritten C++ or assembly, this kind of kernel quickly becomes hard to modify. In FlyDSL, the high-level tiled structure remains visible while still allowing low-level control.
+
+### 3. Low-level AMD control is still available
+
+The implementation still uses architecture-specific operations where needed:
+
+- MFMA intrinsics.
+- async global-to-LDS copy.
+- LDS swizzling.
+- explicit scheduling hints.
+- inline global load/store operations.
+- atomic add for Split-K accumulation.
+
+So FlyDSL gives a useful compromise:
+
+```text
+JIT-friendly structure + explicit GPU control
+```
+
+That is especially valuable for a shape-diverse decode workload.
+
+---
+
+## Kernel-Level Results on GPT-OSS BF16 GEMMs
+
+The optimized path does not replace every existing kernel. Instead, it fills gaps in the current dispatch space.
+
+For GPT-OSS BF16 shapes, the best backend after tuning may be ASM, Triton, native torch, skinny kernels, or FlyDSL. The important point is that the mixed Split-K/Slice-K FlyDSL kernels improve several small-`M` decode-critical cases.
+
+Representative before/after results on GFX950:
+
+| Shape `(M,N,K)` | Before | After | Speedup |
 |---|---:|---:|---:|
-| `(1,128,2880)` | 4.9558 µs | 4.3907 µs | **1.13×** |
-| `(4,128,2880)` | 4.9687 µs | 4.6178 µs | **1.08×** |
-| `(8,128,2880)` | 4.9927 µs | 4.6295 µs | **1.08×** |
-| `(1,640,2880)` | 7.8743 µs | 6.9570 µs | **1.13×** |
-| `(2,640,2880)` | 7.8652 µs | 6.7037 µs | **1.17×** |
-| `(1,2560,2880)` | 9.6772 µs | 7.8998 µs | **1.22×** |
-| `(2,2560,2880)` | 9.8371 µs | 7.9753 µs | **1.23×** |
-| `(4,2560,2880)` | 9.8551 µs | 8.0194 µs | **1.23×** |
-| `(1,2880,2048)` | 9.0917 µs | 6.0971 µs | **1.49×** |
-| `(2,2880,2048)` | 9.2607 µs | 6.4071 µs | **1.45×** |
-| `(1,2880,4096)` | 10.0871 µs | 7.8270 µs | **1.29×** |
-| `(2,2880,4096)` | 9.6663 µs | 8.1896 µs | **1.18×** |
-| `(1,5120,2880)` | 11.5513 µs | 9.4214 µs | **1.23×** |
-| `(2,5120,2880)` | 11.4061 µs | 9.2631 µs | **1.23×** |
+| `(1,128,2880)` | ASM 4.956 us | skinny 4.391 us | **1.13×** |
+| `(1,640,2880)` | ASM 7.874 us | FlyDSL 6.957 us | **1.13×** |
+| `(1,2560,2880)` | ASM 9.677 us | FlyDSL 7.900 us | **1.23×** |
+| `(1,2880,2048)` | ASM 9.092 us | FlyDSL 6.097 us | **1.49×** |
+| `(1,2880,4096)` | Triton 10.087 us | FlyDSL 7.827 us | **1.29×** |
+| `(1,5120,2880)` | ASM 11.551 us | FlyDSL 9.421 us | **1.23×** |
+| `(32,2880,2048)` | ASM 9.267 us | FlyDSL 7.948 us | **1.17×** |
 
-The selected implementation is not always the same. Some shapes still choose existing ASM kernels, some choose Triton/native paths, and many skinny shapes choose FlyDSL variants such as:
-
-```text
-flydsl_gemm2_abf16_wbf16_bf16_t16x128x64_split_k9_...
-flydsl_gemm2_abf16_wbf16_bf16_t16x64x256_split_k4_...
-flydsl_gemm2_abf16_wbf16_bf16_t32x64x64_split_k9_...
-```
-
-That is expected.
-
-The goal is not to replace every GEMM with one universal kernel. The goal is to fill an important hole in the shape portfolio: small-`M`, large-`N/K`, BF16 decode GEMM.
+This is the intended use case: not a universal replacement, but a targeted kernel family that improves important decode shapes.
 
 ---
 
-## Tuning Mental Model
+## Comparison with Reference / hipBLAS-Oriented Paths
 
-A practical tuning strategy is:
+On GFX950, the optimized dispatch path also improves several decode-oriented shapes compared with the reference path.
 
-### 1. If `M` is tiny and `N` is small
+Selected results:
 
-Example:
+| Mode | dtype | M | N | K | Speedup |
+|---|---|---:|---:|---:|---:|
+| eager | FP16 | 32 | 384 | 7168 | **1.606×** |
+| eager | BF16 | 32 | 384 | 7168 | **1.709×** |
+| eager | FP16 | 32 | 384 | 16384 | **1.240×** |
+| eager | BF16 | 32 | 384 | 16384 | **1.272×** |
+| eager | FP16 | 8 | 5120 | 2880 | **1.139×** |
+| eager | BF16 | 8 | 5120 | 2880 | **1.111×** |
+| graph | FP16 | 32 | 384 | 7168 | **2.393×** |
+| graph | BF16 | 32 | 384 | 7168 | **1.770×** |
+| graph | FP16 | 32 | 384 | 16384 | **1.470×** |
+| graph | BF16 | 32 | 384 | 16384 | **1.439×** |
 
-```text
-M = 1
-N = 128
-K = 2880
-```
-
-The normal output grid is extremely small. Use Split-K aggressively to create more CTAs.
-
-### 2. If `M` is tiny and `N` is moderate or large
-
-Example:
-
-```text
-M = 1
-N = 2560
-K = 2880
-```
-
-There is some N parallelism, but often still not enough. Split-K is still useful. A smaller `TILE_M`, such as `16` or `32`, can reduce wasted work.
-
-### 3. If `K` is large
-
-Example:
-
-```text
-K = 4096, 7168, 8192, 16384, 28672
-```
-
-K parallelism becomes increasingly attractive. Both Split-K and Slice-K can help.
-
-### 4. If `M` becomes larger
-
-Example:
-
-```text
-M = 128, 256, 512
-```
-
-The normal `M × N` grid becomes healthier. Split-K may need to decrease, and conventional GEMM kernels may become competitive again.
+There are also shapes where the optimized path is not faster, for example some wider-`N` cases. That is expected. The final system should dispatch per shape rather than force one implementation everywhere.
 
 ---
 
-## Design Tradeoffs
+## End-to-End GPT-OSS-120B Impact
 
-Mixed Split-K + Slice-K is powerful, but it is not free.
+The kernel-level improvements also show up in model serving.
 
-### Benefits
+For GPT-OSS-120B, the optimized GEMM dispatch improves total token throughput across multiple tensor-parallel and concurrency settings:
 
-It increases parallelism when the `M × N` grid is too small.
+| Config | Ref Avg tok/s | Opt Avg tok/s | Speedup |
+|---|---:|---:|---:|
+| TP1-MCC4 | 8,262.16 | 8,482.45 | **1.027×** |
+| TP1-MCC8 | 13,980.48 | 14,446.98 | **1.033×** |
+| TP1-MCC16 | 21,636.85 | 22,067.23 | **1.020×** |
+| TP1-MCC32 | 31,782.37 | 31,884.19 | **1.003×** |
+| TP2-MCC4 | 9,286.73 | 9,963.61 | **1.073×** |
+| TP2-MCC8 | 16,117.64 | 16,415.76 | **1.018×** |
+| TP2-MCC16 | 27,030.60 | 27,897.37 | **1.032×** |
+| TP2-MCC32 | 35,261.69 | 36,825.58 | **1.044×** |
 
-It improves small-`M` decode GEMM latency.
+A concrete TP2-MCC4 serving run improved:
 
-It provides two independent K-parallel knobs:
+| Metric | Before | After |
+|---|---:|---:|
+| Total token throughput | 9,287 tok/s | 10,050 tok/s |
+| Output token throughput | 844 tok/s | 914 tok/s |
+| Mean TTFT | 94.98 ms | 79.05 ms |
+| Mean TPOT | 3.82 ms | 3.62 ms |
+| Mean E2E latency | 473.21 ms | 437.30 ms |
 
-```text
-SPLIT_K        → CTA-level K parallelism
-BLOCK_K_WARPS → warp-group-level K parallelism
-```
-
-It supports:
-
-- BF16 and FP16
-- FP32 accumulation
-- optional bias fusion
-- optional `B` staging through LDS
-- async copy on supported architectures
-- shape-specific tuning
-
-### Costs
-
-Split-K requires:
-
-- global atomic accumulation
-- output initialization
-- semaphore/signal synchronization
-
-Slice-K requires:
-
-- extra LDS storage for partial `C`
-- intra-CTA reduction
-- additional epilogue work
-
-Too much Split-K can become atomic-bound. Too much Slice-K can increase LDS pressure or reduce occupancy. The best configuration is shape-dependent.
-
-That is why this kernel should be viewed as part of a tuned GEMM portfolio, not as a universal replacement.
+This is the real success criterion. The goal was not to maximize standalone GEMM TFLOPS. The goal was to improve decode throughput in an actual serving stack.
 
 ---
 
-## Why This Matters
+## Takeaways
 
-A single GEMM speedup of one or two microseconds can look small in isolation.
+Decode GEMM is not peak GEMM.
 
-But decode repeats these GEMMs:
+The important workload properties are:
 
 ```text
-for every generated token
-for every layer
-for every active request
+small M
+large K
+irregular N
+bias in some models
+shape-specific best kernels
+insufficient M×N tile parallelism
 ```
 
-Small GEMM improvements compound into visible serving improvements.
+The mixed Split-K + Slice-K kernel addresses this by adding K-parallelism at two levels:
 
-That is what the GPT-OSS-120B results show: tuning the decode GEMM path improved total token throughput by up to **1.073×** in the measured configurations, while reducing TPOT, ITL, and end-to-end latency.
+```text
+Split-K: across workgroups
+Slice-K: inside a workgroup
+```
 
-This is the central point:
+The Split-K barrier ensures safe initialization and accumulation.  
+The Slice-K LDS reduction reduces intra-workgroup partials before global atomics.  
+FlyDSL makes the kernel easier to specialize and tune than a pure C++/assembly implementation while still exposing low-level AMD GPU controls.
 
-> For LLM decode, the best GEMM kernel is not necessarily the one that wins a square-GEMM peak-TFLOPS benchmark. It is the one that exposes enough useful parallelism for the actual shapes the model runs every token.
+The result is a practical decode GEMM path: not a universal GEMM replacement, but a targeted optimization that improves real model-serving throughput.# Mixed Split-K + Slice-K GEMM for LLM Decode on AMD GPUs
+
+Most GEMM optimization stories are written around peak TFLOPS: large square matrices, high arithmetic intensity, and enough `M × N` tiles to saturate the whole GPU.
+
+This kernel was built for a different target.
+
+Our motivation is **large language model decode**, where GEMMs are often skinny, irregular, and dominated by small `M`. In decode, `M` can be `1`, `2`, `8`, `16`, `32`, or `64`, while `K` remains large and `N` depends on the projection. A kernel optimized only for large square GEMMs can leave many CUs underutilized in this regime.
+
+The kernel discussed here is a **mixed Split-K + Slice-K FP16/BF16 GEMM** implemented in **FlyDSL** for AMD GPUs. Its goal is not to maximize standalone peak TFLOPS, but to improve the real decode GEMMs that appear in modern LLM serving.
 
 ---
 
-## Summary
+## The Real Target: Decode GEMM Shapes
 
-This FlyDSL kernel implements a BF16/FP16 GEMM optimized for LLM decode workloads on AMD GPUs.
-
-Its core design is mixed K parallelism:
+The GEMM computed by the kernel is:
 
 ```text
-Split-K:
-    CTA-level K partitioning
-
-Slice-K:
-    warp-group-level K partitioning inside one CTA
+C[M, N] = A[M, K] × B[N, K]^T
 ```
 
-The kernel uses:
+The important detail is the shape distribution. Across real model workloads, decode GEMMs look like this:
 
-- MFMA instructions with FP32 accumulation
-- architecture-specific FP16/BF16 MFMA selection
-- LDS staging for `A`
-- optional LDS staging for `B`
-- async global-to-LDS copy on supported architectures
-- XOR-based LDS swizzling
-- double-buffered K pipeline
-- explicit scheduling annotations
-- optional bias fusion
-- LDS reduction for Slice-K
-- global atomic reduction for Split-K
+| Model family | Representative GEMM shapes |
+|---|---|
+| DeepSeek V3 | `M=1..256`, `N={256, 2112, 3072, 7168, 16160}`, `K={1536, 2048, 7168}` |
+| GPT-OSS-120B | `M=1..256`, `N={128, 640, 2560, 2880, 5120}`, `K={512, 2048, 2880, 4096}`, often with bias |
+| GLM-5 | `M={1,2,4,...,256}`, `N={32,128,256,2624,4096,6144,38720}`, `K={2048,3072,4096,6144}` |
+| Kimi K2 | Many small/medium `M` cases, for example `M=8..512`, `N=384/1024/2112/7168`, `K=512/7168` |
+| Llama 70B / 450B | Decode-critical cases include `M=1,16,32,64`, with large `N,K` such as `8192`, `16384`, `26624`, `57344` |
+| Qwen 32B | `M=1..32768`, `N={100,200,800,5120,6400,12800,51200}`, `K={640,1280,3200,5120,6400,25600}` |
 
-The motivation is grounded in real decode shapes from GPT-OSS, DeepSeek V3, GLM5, Kimi K2, Llama 70B/450B, and Qwen32B. These workloads frequently contain small-`M`, large-`N/K` BF16 GEMMs where conventional `M × N` tiling does not expose enough parallelism.
-
-The GPT-OSS-120B serving results confirm that the optimization is not just a microbenchmark improvement. The tuned path improves end-to-end throughput and latency, with measured throughput speedups up to **1.073×**.
-
-The lesson is simple:
+The common pattern is:
 
 ```text
-Decode GEMM optimization is not about chasing peak square-GEMM TFLOPS.
-It is about making the real model shapes faster.
+small M
+large K
+irregular N
+shape-specific best kernel choice
 ```
 
-[[[END]]]<<<<<>>>>>
+For these shapes, a normal block GEMM may not generate enough workgroups from the `M × N` tile space. Even if each CTA is efficient, the whole GPU can be underfilled.
+
+So the design goal becomes:
+
+> Create more useful parallelism along `K` for small-`M` decode GEMMs, while keeping reduction overhead low.
+
+That is why the kernel combines **Split-K** and **Slice-K**.
+
+---
+
+## Design Overview
+
+The kernel introduces two levels of K-dimension parallelism:
+
+| Technique | Scope | Purpose |
+|---|---|---|
+| Split-K | Across workgroups | Increase grid-level parallelism when `M × N` is too small |
+| Slice-K | Inside one workgroup | Split the local K tile across warp groups |
+| Mixed Split-K + Slice-K | Both | Improve decode-shape utilization while reducing global atomic pressure |
+
+The reduction hierarchy is:
+
+```text
+MFMA accumulators
+    ↓
+Slice-K reduction inside LDS
+    ↓
+Split-K accumulation across workgroups
+```
+
+This is the central idea. Instead of sending every partial K result directly to global memory, the kernel first reduces multiple K slices inside the workgroup through LDS. Only the final per-workgroup partial participates in Split-K global accumulation.
+
+---
+
+## Split-K: Creating More Workgroups
+
+Split-K partitions the reduction dimension:
+
+```text
+K = K0 + K1 + ... + Ksplit-1
+```
+
+Each Split-K workgroup computes a partial result:
+
+```text
+C_partial_i = A[:, Ki] × B[:, Ki]^T
+```
+
+The partial results are then accumulated into the same output tile.
+
+This is useful for shapes such as:
+
+```text
+M=1,  N=2560, K=2880
+M=8,  N=5120, K=2880
+M=32, N=384,  K=7168
+M=32, N=2880, K=2048
+```
+
+where the `M × N` tile grid alone may not expose enough parallelism.
+
+But Split-K introduces a correctness problem: multiple workgroups write to the same output tile. The kernel solves this with a lightweight global barrier protocol.
+
+---
+
+## The Split-K Barrier Protocol
+
+The kernel uses two global buffers:
+
+```text
+signal[tile_id]
+semaphore[tile_id]
+```
+
+They coordinate initialization, accumulation, and cleanup.
+
+### 1. Initialize C once
+
+Only the first Split-K partition initializes the output tile.
+
+If bias is enabled, it writes bias. Otherwise, it writes zero.
+
+```text
+if split_k_id == 0:
+    C = bias or 0
+    signal[tile_id] = 1
+```
+
+This prevents another Split-K partition from atomically adding into `C` before `C` has been initialized.
+
+### 2. Other partitions wait
+
+All Split-K partitions wait until initialization is visible:
+
+```text
+while signal[tile_id] == 0:
+    spin
+```
+
+After that, each partition can safely accumulate its partial result.
+
+### 3. The last partition resets the state
+
+Each Split-K workgroup increments a semaphore when it reaches the accumulation phase.
+
+The last arriving partition resets both buffers:
+
+```text
+semaphore[tile_id] = 0
+signal[tile_id] = 0
+```
+
+This makes the protocol self-contained. No separate cleanup kernel is required.
+
+The full flow is:
+
+```text
+initialize C once
+wait for initialization
+atomic-add Split-K partials
+last Split-K partition cleans up
+```
+
+This mechanism is critical for using Split-K inside a production decode path, where extra launches or host-side synchronization would be too expensive.
+
+---
+
+## Slice-K: Reducing Inside the Workgroup
+
+Split-K works across workgroups. Slice-K works inside one workgroup.
+
+The kernel allows multiple warp groups to split a local `BLOCK_K` tile. Each K-slice computes its own partial accumulator. These partials are written into LDS:
+
+```text
+LDS[slice_k_id, m, n] = partial C
+```
+
+Then the workgroup reduces them:
+
+```text
+C_tile = sum over slice_k_id
+```
+
+If Split-K is disabled, this reduced value is written directly to global memory.
+
+If Split-K is enabled, this value becomes the workgroup’s Split-K partial and is accumulated globally.
+
+This gives a two-stage reduction:
+
+```text
+intra-workgroup reduction: LDS
+inter-workgroup reduction: global atomic add
+```
+
+That is cheaper than pushing every K-slice partial directly to global memory.
+
+---
+
+## Memory Pipeline and LDS Layout
+
+The kernel follows a standard high-performance GEMM pipeline:
+
+1. Load A from global memory.
+2. Optionally stage B through LDS.
+3. Load MFMA fragments.
+4. Execute MFMA.
+5. Prefetch the next K block.
+6. Overlap global loads, LDS reads, and MFMA.
+
+There are two major data paths:
+
+| Path | Description | Why it exists |
+|---|---|---|
+| A to LDS, B from global | Lower LDS usage | Often good for skinny decode shapes |
+| A and B to LDS | More regular reuse | Better for some larger or reuse-heavy shapes |
+
+The kernel also uses an XOR-style LDS swizzle to reduce bank conflicts. Once global latency is hidden, LDS bank conflicts can become a significant limiter, so the shared-memory layout matters.
+
+---
+
+## Why FlyDSL?
+
+The kernel is implemented in FlyDSL rather than handwritten C++/HIP for three practical reasons.
+
+### 1. Shape-specialized JIT
+
+Decode GEMM is highly shape-sensitive. A good strategy for:
+
+```text
+M=1, N=5120, K=2880
+```
+
+is not necessarily good for:
+
+```text
+M=128, N=2880, K=2048
+```
+
+FlyDSL lets the kernel specialize on:
+
+```text
+dtype
+N, K
+TILE_M, TILE_N, TILE_K
+SPLIT_K
+BLOCK_M_WARPS
+BLOCK_N_WARPS
+BLOCK_K_WARPS
+B_TO_LDS
+HAS_BIAS
+```
+
+That makes it practical to generate and tune multiple variants for different decode shapes.
+
+### 2. Split-K and Slice-K remain readable
+
+The Split-K semaphore protocol, Slice-K LDS reduction, optional B-to-LDS path, and bias handling remain visible at the DSL level.
+
+In handwritten C++ or assembly, this logic quickly becomes hard to maintain. FlyDSL keeps the tiled GEMM structure explicit while still allowing low-level control.
+
+### 3. Low-level AMD control is still available
+
+The implementation still uses hardware-specific mechanisms where needed:
+
+- MFMA instructions.
+- Async global-to-LDS copy.
+- LDS swizzling.
+- Explicit scheduling hints.
+- Inline global load/store operations.
+- Atomic add for Split-K accumulation.
+
+So FlyDSL gives a useful middle ground:
+
+```text
+JIT-friendly structure + low-level GPU control
+```
+
+That combination is especially valuable for decode workloads with many shape-specific kernels.
+
+---
+
+## Kernel-Level Results on GPT-OSS BF16 GEMMs
+
+The optimized dispatch path does not force this kernel everywhere. Instead, it selects among existing ASM kernels, Triton/native kernels, skinny kernels, and FlyDSL variants.
+
+The mixed Split-K/Slice-K FlyDSL kernels improve several GPT-OSS BF16 decode-critical shapes on GFX950.
+
+| Shape `(M,N,K)` | Before | After | Speedup |
+|---|---:|---:|---:|
+| `(1,128,2880)` | ASM 4.956 us | skinny 4.391 us | **1.13×** |
+| `(1,640,2880)` | ASM 7.874 us | FlyDSL 6.957 us | **1.13×** |
+| `(1,2560,2880)` | ASM 9.677 us | FlyDSL 7.900 us | **1.23×** |
+| `(1,2880,2048)` | ASM 9.092 us | FlyDSL 6.097 us | **1.49×** |
+| `(1,2880,4096)` | Triton 10.087 us | FlyDSL 7.827 us | **1.29×** |
+| `(1,5120,2880)` | ASM 11.551 us | FlyDSL 9.421 us | **1.23×** |
+| `(32,2880,2048)` | ASM 9.267 us | FlyDSL 7.948 us | **1.17×** |
+
+The important point is not that FlyDSL wins every case. It does not. The important point is that it fills holes in the existing kernel set, especially for small-`M`, large-`K` decode GEMMs.
+
+---
+
+## Comparison with Reference / hipBLAS-Oriented Paths
+
+On GFX950, the optimized path improves several decode-oriented shapes compared with the reference path.
+
+| Mode | dtype | M | N | K | Speedup |
+|---|---|---:|---:|---:|---:|
+| eager | FP16 | 32 | 384 | 7168 | **1.606×** |
+| eager | BF16 | 32 | 384 | 7168 | **1.709×** |
+| eager | FP16 | 32 | 384 | 16384 | **1.240×** |
+| eager | BF16 | 32 | 384 | 16384 | **1.272×** |
+| eager | FP16 | 8 | 5120 | 2880 | **1.139×** |
+| eager | BF16 | 8 | 5120 | 2880 | **1.111×** |
+| graph | FP16 | 32 | 384 | 7168 | **2.393×** |
+| graph | BF16 | 32 | 384 | 7168 | **1.770×** |
+| graph | FP16 | 32 | 384 | 16384 | **1.470×** |
+| graph | BF16 | 32 | 384 | 16384 | **1.439×** |
+
+There are also shapes where the optimized path is not faster, for example some wide-`N` cases. That is expected. Decode GEMM needs shape-based dispatch, not a single universal kernel.
+
+---
+
+## End-to-End GPT-OSS-120B Impact
+
+The kernel-level improvements translate into measurable serving gains.
+
+For GPT-OSS-120B, the optimized GEMM dispatch improves total token throughput across multiple tensor-parallel and concurrency settings:
+
+| Config | Ref Avg tok/s | Opt Avg tok/s | Speedup |
+|---|---:|---:|---:|
+| TP1-MCC4 | 8,262.16 | 8,482.45 | **1.027×** |
+| TP1-MCC8 | 13,980.48 | 14,446.98 | **1.033×** |
+| TP1-MCC16 | 21,636.85 | 22,067.23 | **1.020×** |
+| TP1-MCC32 | 31,782.37 | 31,884.19 | **1.003×** |
+| TP2-MCC4 | 9,286.73 | 9,963.61 | **1.073×** |
+| TP2-MCC8 | 16,117.64 | 16,415.76 | **1.018×** |
+| TP2-MCC16 | 27,030.60 | 27,897.37 | **1.032×** |
+| TP2-MCC32 | 35,261.69 | 36,825.58 | **1.044×** |
+
+A concrete TP2-MCC4 serving run improved:
+
+| Metric | Before | After |
+|---|---:|---:|
+| Total token throughput | 9,287 tok/s | 10,050 tok/s |
+| Output token throughput | 844 tok/s | 914 tok/s |
+| Mean TTFT | 94.98 ms | 79.05 ms |
+| Mean TPOT | 3.82 ms | 3.62 ms |
+| Mean E2E latency | 473.21 ms | 437.30 ms |
+
+This is the real success criterion: the optimization is visible at the model-serving level, not just in isolated GEMM benchmarks.
