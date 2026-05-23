@@ -2175,7 +2175,7 @@ P99 E2EL (ms):                           456.54
 ==================================================
 ```
 
-- 下面是gptoss的bf16 gemm tune前后数据对比：
+- 下面是gptoss的bf16 gemm tune前后数据对比 (着重对比和asm的增速)：
  gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
 -gfx950,256,1,128,2880,True,torch.bfloat16,torch.bfloat16,False,False,asm,1,14,4.9558,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0234,0.15,149.99
 -gfx950,256,2,128,2880,True,torch.bfloat16,torch.bfloat16,False,False,asm,1,13,4.9466,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0195,0.3,151.48
@@ -2409,3 +2409,31 @@ fx950,0.0199,22.76,2856.98
 +gfx950,256,96,5120,2880,True,torch.bfloat16,torch.bfloat16,False,False,asm,8,3,14.5578,_ZN5aiter39bf16gemm_fp32bf16_tn_96x64_splitk_cleanE,0.0076,194.48,2131.31
 +gfx950,256,112,5120,2880,True,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,17.0959,native,0.0,193.21,1829.87
 +gfx950,256,128,5120,2880,True,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,17.1302,native,0.0,220.36,1841.15
+
+- 一些在和hipblas对比的数据如下，也说明下:
+### Key-Results  for GFX950:
+
+| mode  | dtype | m  | n    | k     | speedup |
+|-------|-------|----|------|-------|---------|
+| eager | fp16  | 32 | 384  | 7168  | 1.606   |
+| eager | bf16  | 32 | 384  | 7168  | 1.709   |
+| eager | fp16  | 32 | 7168 | 2048  | 0.849   |
+| eager | bf16  | 32 | 7168 | 2048  | 0.895   |
+| eager | fp16  | 32 | 384  | 16384 | 1.240   |
+| eager | bf16  | 32 | 384  | 16384 | 1.272   |
+| eager | fp16  | 8  | 5120 | 2880  | 1.139   |
+| eager | bf16  | 8  | 5120 | 2880  | 1.111   |
+| eager | fp16  | 32 | 2880 | 2048  | 1.059   |
+| eager | bf16  | 32 | 2880 | 2048  | 1.132   |
+| graph | fp16  | 32 | 384  | 7168  | 2.393   |
+| graph | bf16  | 32 | 384  | 7168  | 1.770   |
+| graph | fp16  | 32 | 7168 | 2048  | 0.871   |
+| graph | bf16  | 32 | 7168 | 2048  | 0.896   |
+| graph | fp16  | 32 | 384  | 16384 | 1.470   |
+| graph | bf16  | 32 | 384  | 16384 | 1.439   |
+| graph | fp16  | 8  | 5120 | 2880  | 1.139   |
+| graph | bf16  | 8  | 5120 | 2880  | 1.118   |
+| graph | fp16  | 32 | 2880 | 2048  | 1.104   |
+| graph | bf16  | 32 | 2880 | 2048  | 1.095   |
+
+- design 设计着重说明下 split-k 的barrier机制和slice k叠加，着重强调下flydsl如何简化逻辑并且有利于jit(相比cpp)
