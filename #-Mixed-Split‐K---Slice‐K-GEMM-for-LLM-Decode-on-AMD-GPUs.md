@@ -1,7 +1,3 @@
-==== SYSTEM ==== MODEL_NAME:GPT-5.5
-
-# Mixed Split-K + Slice-K GEMM for LLM Decode on AMD GPUs
-
 This kernel was not written to win a peak-TFLOPS benchmark.
 
 It was written for a much less glamorous, but much more important, problem in production LLM serving: **decode-time GEMMs with small `M`, large `N/K`, BF16 inputs, optional bias, and shapes that repeat across real models**.
