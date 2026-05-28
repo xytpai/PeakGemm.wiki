@@ -18,3 +18,34 @@ This blog focuses on a FlyDSL-based BF16/F16 GEMM kernel optimized for these AI 
 The goal is not to chase the highest possible peak TFLOPS on a single large GEMM. The goal is to make the decode path faster for real AI model workloads.
 
 ---
+
+## Workload Summary
+
+The table below summarizes the listed GEMM shapes. The ratios are **shape-count based**, not runtime-weighted. Each row corresponds to one listed GEMM configuration.
+
+| Model / Workload | # Shapes | Share of Total | `M <= 32` | `M <= 128` | Max `M` | Bias | DType / OutDType |
+|---|---:|---:|---:|---:|---:|---|---|
+| DeepSeek V3 | 58 | 7.0% | 44.8% | 91.4% | 256 | No | BF16 / BF16 |
+| GPT-OSS | 89 | 10.7% | 47.2% | 94.4% | 256 | Yes | BF16 / BF16 |
+| GLM5 | 88 | 10.6% | 55.7% | 83.0% | 16384 | No | BF16 / BF16 |
+| Kimi K2 | 125 | 15.1% | 12.0% | 39.2% | 512 | No | BF16 / BF16 |
+| Llama 450B | 156 | 18.8% | 23.1% | 38.5% | 32768 | No | BF16 / BF16 |
+| Llama 70B | 156 | 18.8% | 23.1% | 38.5% | 32768 | No | BF16 / BF16 |
+| Qwen 32B | 156 | 18.8% | 23.1% | 38.5% | 32768 | No | BF16 / BF16 |
+| **Total** | **828** | **100%** | **29.0%** | **53.0%** | — | — | **100% BF16 / BF16** |
+
+---
+
+## Shape Regime Breakdown
+
+| `M` Range | # Shapes | Ratio | Interpretation |
+|---|---:|---:|---|
+| `M <= 32` | 240 | 29.0% | Highly decode-oriented, very small token/request batch |
+| `33 <= M <= 128` | 199 | 24.0% | Small-to-medium decode / continuous batching regime |
+| `129 <= M <= 512` | 166 | 20.0% | Larger decode batches or short prefill-like workloads |
+| `M > 512` | 223 | 26.9% | Prefill / large batch / long sequence regimes |
+| **Total** | **828** | **100%** | — |
+
+A key observation is that **53% of the listed shapes have `M <= 128`**. These are exactly the cases where a generic large-GEMM kernel may suffer from insufficient parallelism, poor occupancy, or inefficient memory movement. This is where Slice-K, Split-K, and careful LDS pipelining become especially useful.
+
+---
