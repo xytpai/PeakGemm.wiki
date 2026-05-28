@@ -64,6 +64,26 @@ Therefore, the kernel should be designed as a tunable family instead of a single
 
 ## Technical Details
 
+This kernel is designed as a shape-specialized GEMM family rather than a single fixed GEMM. For decode-oriented workloads, the main challenge is often not raw peak compute, but how to expose enough parallelism when $M$ is small and $K$ is large.
+
+At a high level, the kernel computes $C = A B^T + \text{bias}$, where
+
+$$
+A \in \mathbb{R}^{M \times K}, \qquad
+B \in \mathbb{R}^{N \times K}, \qquad
+C \in \mathbb{R}^{M \times N}.
+$$
+
+The output matrix is tiled as $C_{tile} \in \mathbb{R}^{T_M \times T_N}$ and each CTA is responsible for one $(M, N)$ tile, optionally further parallelized along $K$ through Slice-K and Split-K.
+
+### Slice-K: Intra-CTA K Parallelism
+
+For decode GEMM, many important shapes have small $M$ and large $K$. A conventional CTA tile usually maps one block to one output tile:
+
+$C_{BM \times BN} = A_{BM \times K} \cdot B_{BN \times K}^{T}$
+
+When $M$ is small, the number of $M \times N$ output tiles may be limited, so the GPU may not get enough parallelism. Slice-K addresses this by splitting the $K$ dimension **inside one CTA** across multiple warp groups.
+
 ---
 
 ## Summary
