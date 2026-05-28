@@ -34,9 +34,7 @@ The table below summarizes the listed GEMM shapes. The ratios are **shape-count 
 | Qwen 32B | 156 | 18.8% | 23.1% | 38.5% | 32768 | No | BF16 / BF16 |
 | **Total** | **828** | **100%** | **29.0%** | **53.0%** | — | — | **100% BF16 / BF16** |
 
----
-
-## Shape Regime Breakdown
+A key observation is that **53% of the listed shapes have `M <= 128`**. These are exactly the cases where a generic large-GEMM kernel may suffer from insufficient parallelism, poor occupancy, or inefficient memory movement. This is where Slice-K, Split-K, and careful LDS pipelining become especially useful.
 
 | `M` Range | # Shapes | Ratio | Interpretation |
 |---|---:|---:|---|
@@ -46,6 +44,17 @@ The table below summarizes the listed GEMM shapes. The ratios are **shape-count 
 | `M > 512` | 223 | 26.9% | Prefill / large batch / long sequence regimes |
 | **Total** | **828** | **100%** | — |
 
-A key observation is that **53% of the listed shapes have `M <= 128`**. These are exactly the cases where a generic large-GEMM kernel may suffer from insufficient parallelism, poor occupancy, or inefficient memory movement. This is where Slice-K, Split-K, and careful LDS pipelining become especially useful.
+These ratios explain why decode GEMM optimization should be shape-driven.
+
+For example:
+
+- When `M` is tiny, a normal `M x N` tiling strategy may not launch enough CTAs.
+- When `K` is large, Split-K can expose more parallelism even if `M` and `N` are small.
+- When `BLOCK_K_WARPS > 1`, Slice-K allows multiple warp groups to cooperate along the K dimension inside one block.
+- When global memory latency dominates, LDS pipelining and staged A/B loading become critical.
+- When the shape distribution varies across models, tile sizes and warp layouts must be jointly tuned rather than fixed globally.
+
+Therefore, the kernel should be designed as a tunable family instead of a single static implementation. FlyDSL makes this convenient: the same kernel template can generate specialized variants by changing parameters such as `TILE_M`, `TILE_N`, `TILE_K`, `STAGES`, `SPLIT_K`, `SLICE_K`, and whether matrix B is staged through LDS. In the following sections, we will walk through how this GEMM kernel uses Slice-K, Split-K, LDS pipelining, and FlyDSL-based joint tuning to accelerate AI model decode workloads.
 
 ---
+
