@@ -78,11 +78,32 @@ The output matrix is tiled as $C_{tile} \in \mathbb{R}^{T_M \times T_N}$ and eac
 
 ### Slice-K: Intra-CTA K Parallelism
 
-For decode GEMM, many important shapes have small $M$ and large $K$. A conventional CTA tile usually maps one block to one output tile:
-
-$C_{BM \times BN} = A_{BM \times K} \cdot B_{BN \times K}^{T}$
-
 When $M$ is small, the number of $M \times N$ output tiles may be limited, so the GPU may not get enough parallelism. Slice-K addresses this by splitting the $K$ dimension **inside one CTA** across multiple warp groups.
+
+Inside the kernel, each K-slice produces its own MFMA accumulator. These partial accumulators are first written into LDS:
+
+$$
+\text{LDS}[s,m,n] = P_s[m,n]
+$$
+
+Then the CTA performs a local reduction:
+
+$$
+C[m,n]=
+\sum_{s=0}^{S-1}
+\text{LDS}[s,m,n]
+$$
+
+This is cheaper than inter-CTA Split-K because the reduction is local to one CTA and does not require global atomics.
+
+The main benefit is for small M, large K decode shapes:
+
+- more warp groups participate in one output tile;
+- parallelism is extracted from the reduction dimension;
+- the final reduction stays in LDS;
+- GPU utilization improves when the $M \times N$ grid is small.
+
+In short, Slice-K trades a small LDS reduction overhead for better intra-CTA parallelism, making it useful for decode-oriented GEMMs where $M$ is small but $K$ is large.
 
 ---
 
