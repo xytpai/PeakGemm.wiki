@@ -105,6 +105,59 @@ The main benefit is for small M, large K decode shapes:
 
 In short, Slice-K trades a small LDS reduction overhead for better intra-CTA parallelism, making it useful for decode-oriented GEMMs where $M$ is small but $K$ is large.
 
+### Split-K: Inter-CTA K Parallelism
+
+Slice-K is local to one CTA. Split-K goes further by splitting the $K$ dimension across multiple CTAs.
+
+Suppose Split-K uses $S_{\text{split}}$ partitions. Each partition computes:
+
+$$P_p[m,n]=\sum_{k = pK_s}^{(p+1)K_s - 1}A[m,k] B[n,k],$$
+
+where
+
+$$K_s = \frac{K}{S_{\text{split}}}.$$
+
+The final result is:
+
+$$
+C[m,n]=C_{\text{init}}[m,n]+
+\sum_{p=0}^{S_{\text{split}}-1}
+P_p[m,n].
+$$
+
+Here $C_{\text{init}}$ is either zero or bias:
+
+$$
+C_{\text{init}}[m,n]=
+\begin{cases}
+0, & \text{without bias}, \\
+\text{bias}[n], & \text{with bias}.
+\end{cases}
+$$
+
+Because multiple CTAs contribute to the same output tile, each Split-K partition accumulates its partial result into global memory using atomic add.
+
+```text
+Same C tile, multiple K partitions
+
+K partition 0 ──► P0 ─┐
+K partition 1 ──► P1 ─┤
+K partition 2 ──► P2 ─┼─► atomic add ─► C tile
+K partition 3 ──► P3 ─┘
+```
+
+Split-K is especially useful when $M$ is very small. In that case, the number of normal output CTAs may be too small to fully occupy the GPU. Split-K increases the grid size by adding parallelism along $K$. The main challenge of Split-K is correctness. Before any Split-K CTA performs atomic accumulation, the output tile must be initialized: $$C \leftarrow C_{\text{init}}.$$ Otherwise, an initialization store could race with an atomic add.
+To avoid this, the kernel uses a lightweight Split-K barrier with two global arrays: $$semaphore_t$$ and $$signal_t$$. Where $t$ is the output tile id.
+
+The protocol is:
+
+1. The first Split-K partition initializes $C$ to zero or bias.
+2. The first Split-K partition triggers the signal.
+3. Other Split-K partitions spin-wait until the signal is triggered.
+4. After the signal is visible, all partitions are allowed to atomic-add their partial results.
+5. A semaphore counts how many Split-K CTAs have reached the safe point.
+6. The last arriving CTA resets the state for reuse:
+
 ---
 
 ## Summary
