@@ -19,7 +19,7 @@ The goal is not to chase the highest possible peak TFLOPS on a single large GEMM
 
 ---
 
-## Workload Summary
+## Workload Analysis
 
 The table below summarizes the listed GEMM shapes. The ratios are **shape-count based**, not runtime-weighted. Each row corresponds to one listed GEMM configuration.
 
