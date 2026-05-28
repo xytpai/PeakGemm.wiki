@@ -107,9 +107,7 @@ In short, Slice-K trades a small LDS reduction overhead for better intra-CTA par
 
 ### Split-K: Inter-CTA K Parallelism
 
-Slice-K is local to one CTA. Split-K goes further by splitting the $K$ dimension across multiple CTAs.
-
-Suppose Split-K uses $S_{\text{split}}$ partitions. Each partition computes:
+Slice-K is local to one CTA. Split-K goes further by splitting the $K$ dimension across multiple CTAs. Suppose Split-K uses $S_{\text{split}}$ partitions. Each partition computes:
 
 $$P_p[m,n]=\sum_{k = pK_s}^{(p+1)K_s - 1}A[m,k] B[n,k],$$
 
