@@ -149,12 +149,10 @@ To avoid this, the kernel uses a lightweight Split-K barrier with two global arr
 
 The protocol is:
 
-1. The first Split-K partition initializes $C$ to zero or bias.
-2. The first Split-K partition triggers the signal.
-3. Other Split-K partitions spin-wait until the signal is triggered.
-4. After the signal is visible, all partitions are allowed to atomic-add their partial results.
-5. A semaphore counts how many Split-K CTAs have reached the safe point.
-6. The last arriving CTA resets the state for reuse:
+1. The first Split-K partition initializes $C$ to zero or bias. Then triggers the $signal_t$ when the initialization is ready.
+2. Other Split-K partitions spin-wait until the $signal_t$ is triggered.
+3. After the signal is visible, all partitions are allowed to atomic-add their partial results. $semaphore_t$ counts how many Split-K CTAs have reached the safe point.
+4. The last arriving CTA resets the state for reuse.
 
 ## LDS Multi-Stage Pipeline
 
