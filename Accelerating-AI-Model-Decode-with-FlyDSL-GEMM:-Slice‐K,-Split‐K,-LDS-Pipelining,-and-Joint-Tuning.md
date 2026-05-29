@@ -156,113 +156,13 @@ The protocol is:
 5. A semaphore counts how many Split-K CTAs have reached the safe point.
 6. The last arriving CTA resets the state for reuse:
 
-### LDS Pipeline
+## LDS Multi-Stage Pipeline
 
-The LDS pipeline is responsible for overlapping global memory movement with MFMA compute. For each $K$ tile, the kernel loads tiles of $A$ and optionally $B$ into LDS:
+This kernel uses an LDS multi-stage pipeline to hide global memory latency behind matrix-core computation. The key idea is to treat LDS as a circular buffer with `T` stages, where each stage holds one K-tile of the operands needed by the current output tile.
 
-$$
-A_{\text{LDS}}
-\in
-\mathbb{R}^{S_{\text{stage}} \times T_M \times T_K},
-$$
+Instead of loading a K-tile from global memory and immediately waiting for it, the kernel issues asynchronous global-to-LDS copies ahead of time. In the prologue, it starts by asynchronously filling `T - 1` LDS stages with the first `T - 1` K-tiles. These copies are launched before the main computation begins, so global memory traffic is already in flight while the pipeline is being prepared.
 
-$$
-B_{\text{LDS}}
-\in
-\mathbb{R}^{S_{\text{stage}} \times T_N \times T_K}.
-$$
-
-Here:
-
-$$S_{\text{stage}} = \text{STAGES}.$$
-
-The pipeline uses a circular buffer over LDS stages. At any time, one stage is being consumed by MFMA, while another stage is being filled with the next global-memory tile.
-
-The pipeline has three phases:
-
-#### 1. Prologue
-
-The kernel preloads the first few $K$ tiles into LDS:
-
-$$K_0, K_1, \dots, K_{S_{\text{stage}}-2}.$$
-
-This prepares data before the main compute loop starts.
-
-#### 2. Steady State
-
-During the main loop, the kernel overlaps:
-
-$$
-\text{load } K_{i+S_{\text{stage}}-1}
-\quad
-\text{with}
-\quad
-\text{compute } K_i.
-$$
-
-The steady-state pipeline looks like:
-
-```text
-Time ─────────────────────────────────────────►
-
-Stage 0:  load K0      compute K0      load K2      compute K2
-Stage 1:  load K1      compute K1      load K3      compute K3
-```
-
-For more stages:
-
-```text
-Time ─────────────────────────────────────────────────────►
-
-Stage 0:  load K0        compute K0        load K4        ...
-Stage 1:  load K1        compute K1        load K5        ...
-Stage 2:  load K2        compute K2        load K6        ...
-Stage 3:  load K3        compute K3        load K7        ...
-```
-
-The LDS stage index is advanced as a ring buffer:
-
-$$stage_{next}=(stage_{current}+1)\bmod stages.$$
-
-Each compute step performs:
-
-$$
-C_{frag}
-\leftarrow
-C_{frag}
-+
-A_{\text{LDS}}^{(i)}
-\left(B_{\text{LDS}}^{(i)}\right)^T.
-$$
-
-When $B$ is not staged through LDS, the kernel uses a mixed path:
-
-```text
-A: Global ──► LDS ──► MFMA
-B: Global ──► registers ──► MFMA
-```
-
-When $B$ is staged through LDS, both operands use LDS:
-
-```text
-A: Global ──► LDS ──┐
-                    ├──► MFMA
-B: Global ──► LDS ──┘
-```
-
-Staging $B$ through LDS can improve data reuse and scheduling flexibility, especially for larger tiles, but it also increases LDS usage.
-
-#### 3. Epilogue
-
-After the last global-memory loads are issued, the kernel drains the remaining LDS stages:
-
-$$
-K_{last - S_{\text{stage}} + 1},
-\dots,
-K_{last}.
-$$
-
-No new loads are issued in this phase; the kernel only consumes already-loaded LDS tiles.
+After the prologue, the kernel enters the steady-state loop. At each iteration, one LDS stage is consumed by the matrix-core computation, while another stage is used as the destination for a future K-tile. Before using the current stage, the kernel waits only for the corresponding asynchronous copy to complete. Once that stage is safe to read, the warps load fragments from LDS and feed them into WMMA or MFMA instructions. At the same time, the kernel immediately launches another asynchronous copy to fill the next free LDS stage with a later K-tile.
 
 ---
 
