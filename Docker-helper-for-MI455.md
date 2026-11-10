@@ -14,7 +14,7 @@ docker run \
     -v /data2/models:/models:ro \
     --name xyt_docker \
     --entrypoint /bin/bash \
-    rocm/fw-bringup-mlperf:gfx1250-atom-20261106
+    rocm/fw-bringup:gfx1250-minimax-m3-20261106
 
 # ln -s libamdhip64.so.7 \
 #   /usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/libamdhip64.so
